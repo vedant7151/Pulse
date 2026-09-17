@@ -179,7 +179,6 @@ Login credentials:
 
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
-| POST | `/auth/token` | ❌ | Login, get JWT |
 | GET | `/auth/me` | ✅ | Current user info |
 | GET | `/metrics/monthly-revenue` | ✅ | Monthly revenue series |
 | GET | `/metrics/region-breakdown` | ✅ | Sales by region |
@@ -193,7 +192,7 @@ Login credentials:
 | GET | `/forecast/revenue?periods=6` | ✅ | Prophet revenue forecast |
 | GET | `/forecast/anomalies?z_threshold=2.0` | ✅ | Z-score anomalies |
 | GET | `/export/pdf` | ✅ | Download PDF report |
-| GET | `/health` | ❌ | Health check |
+
 
 ---
 
