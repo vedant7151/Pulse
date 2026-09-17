@@ -87,32 +87,21 @@ access — all on free-tier tooling, no local database file.
 
 ## Features
 
-| Feature | Technology | Status | Notes |
-|---|---|---|---|
-| JWT Authentication | python-jose + passlib | ✅ Live | 8-hour sessions, role-based, users table in Postgres |
-| Database | PostgreSQL (Neon / Supabase) | ✅ Live | Free-tier managed Postgres, no local DB file |
-| Revenue charts | Recharts | ✅ Live | Area, Bar, Line charts |
-| ML Forecasting | Facebook Prophet | ✅ Live | Configurable lookahead + confidence bands |
-| Anomaly Detection | Z-score (scipy/numpy) | ✅ Live | Monthly + weekly granularity |
-| NL → SQL | Groq (openai/gpt-oss-120b) | ✅ Live | Read-only enforced, defense-in-depth validation |
-| Streaming chat | SSE (Server-Sent Events) | ✅ Live | Token-by-token streaming |
-| Multi-turn memory | `chat_turns` table (Postgres) | ✅ Live | 20-turn rolling window, survives restarts |
-| Sentiment tagging | Groq (chained call) | ✅ Live | positive / negative / neutral |
-| Weekly AI summary | Groq + in-memory cache | ✅ Live | Regenerates every hour |
-| PDF export | ReportLab | ✅ Live | Tables, metrics, summary |
-| Rate limiting | slowapi | ✅ Live | Per-route, per-IP |
-| Automated tests | pytest + httpx | ✅ Live | Auth, metrics, SQL safety |
-| User registration / password reset | — | 🔜 Planned | Currently two seeded demo accounts only |
-| Refresh tokens | — | 🔜 Planned | JWTs are long-lived (8h) with no revocation |
-| Schema migrations | Alembic | 🔜 Planned | `setup_db.py` recreates the schema instead of diffing |
-| Structured logging / observability | Sentry or similar | 🔜 Planned | No request tracing or error monitoring yet |
-| Production deploy config | nginx / gunicorn | 🔜 Planned | `uvicorn --reload` is dev-only today |
-| Secrets manager | Vault / cloud KMS | 🔜 Planned | Secrets currently live in `.env` only |
-| Environment profiles (dev/staging/prod) | — | 🔜 Planned | One `.env` covers all environments |
-| Frontend automated tests | Vitest / RTL / Cypress | 🔜 Planned | Not started |
-| CI/CD pipeline | GitHub Actions | 🔜 Planned | Not started |
-| Containerization | Docker | 🔜 Planned | Not started |
-| Accessibility (a11y) audit | — | 🔜 Planned | Not started |
+| Feature | Technology | Notes |
+|---|---|---|
+| JWT Authentication | python-jose + passlib | 8-hour sessions, role-based, users table in Postgres |
+| Database | PostgreSQL (Neon / Supabase) | Free-tier managed Postgres, no local DB file |
+| Revenue charts | Recharts | Area, Bar, Line charts |
+| ML Forecasting | Facebook Prophet | Configurable lookahead + confidence bands |
+| Anomaly Detection | Z-score (scipy/numpy) | Monthly + weekly granularity |
+| NL → SQL | Groq (openai/gpt-oss-120b) | Read-only enforced, defense-in-depth validation |
+| Streaming chat | SSE (Server-Sent Events) | Token-by-token streaming |
+| Multi-turn memory | `chat_turns` table (Postgres) | 20-turn rolling window, survives restarts |
+| Sentiment tagging | Groq (chained call) | positive / negative / neutral |
+| Weekly AI summary | Groq + in-memory cache | Regenerates every hour |
+| PDF export | ReportLab | Tables, metrics, summary |
+| Rate limiting | slowapi | Per-route, per-IP |
+| Automated tests | pytest + httpx | Auth, metrics, SQL safety |
 
 ---
 
