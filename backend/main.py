@@ -1,29 +1,35 @@
 """
-main.py — FastAPI backend for the AI-Powered Sales & Revenue Intelligence Dashboard.
+main.py — FastAPI backend v3.0 for Pulse Crypto Market Intelligence.
 
 Features:
-- JWT authentication (login / protected routes)
-- Metrics endpoints (monthly revenue, region, top products, MoM growth)
-- NL→SQL query endpoint with read-only enforcement
-- Streaming LLM responses via Groq (OpenAI-compatible API)
-- Revenue forecasting (Prophet)
-- Anomaly detection (Z-score)
-- Weekly AI executive summary (cached)
-- PDF export
-- Rate limiting (slowapi)
+- Live Coinbase Exchange + Kraken v2 WebSocket ingestion (embedded `direct` mode
+  by default; switch to Kafka/Redpanda via EVENT_BUS=kafka)
+- Real-time browser streaming via WebSocket (/ws/live) & SSE (/stream/live)
+- 30-pair, 8-sector analytics APIs (candles, spreads, sectors, movers, scatter,
+  correlation matrix, anomalies, stream health)
+- Background Prophet forecasting worker persisting runs to `forecasts` (with
+  Forecast vs. Actual overlay & MAPE % accuracy)
+- Dedicated `pulse_readonly` Postgres role + sqlglot AST validator + 5s timeout
+- JWT auth, Groq AI executive summary (TTL cached), PDF export, rate limiting
 """
 
+from __future__ import annotations
+
+import asyncio
 import json
+import logging
 import os
 import re
 import time
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from uuid import uuid4
 
+import numpy as np
+import pandas as pd
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.security import OAuth2PasswordRequestForm
@@ -34,40 +40,141 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from sqlalchemy import text
 
-from auth import Token, User, authenticate_user, create_access_token, get_current_user, require_admin
-from db import get_engine
-from export_pdf import generate_pdf_report
-from forecasting import get_anomalies, get_forecast, get_weekly_anomalies
-
 load_dotenv()
+
+from auth import Token, User, authenticate_user, create_access_token, get_current_user, require_admin  # noqa: E402
+from chat_agent import classify_sentiment, run_agent_step  # noqa: E402
+from db import get_engine, is_dedicated_readonly_role_configured, run_readonly_sql  # noqa: E402
+from export_pdf import generate_pdf_report  # noqa: E402
+from forecasting import (  # noqa: E402
+    compute_forecast_batch,
+    get_anomalies,
+    get_forecast,
+    list_available_forecasts,
+    run_prophet_forecast,
+)
+from ingestion.consumer import MarketConsumer  # noqa: E402
+from ingestion.event_bus import get_event_bus  # noqa: E402
+from ingestion.models import TOPIC_ALERTS_ANOMALIES, TOPIC_CANDLES_1M, TOPIC_TICKS_RAW  # noqa: E402
+from ingestion.producer import MarketProducer  # noqa: E402
+from sql_guard import is_safe_select, validate_readonly_sql  # noqa: E402
+from state import get_active_redis_url, state  # noqa: E402
+
+logger = logging.getLogger("pulse.api")
 
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
 
-# ── Rate limiter ──────────────────────────────────────────────────────────────
-limiter = Limiter(key_func=get_remote_address)
+CANDLE_TABLES = {"1m": "candles_1m", "1h": "candles_1h", "1d": "candles_1d"}
+SUMMARY_CACHE_TTL = 900  # 15 minutes for live market summary
+FORECAST_REFRESH_SEC = int(os.getenv("FORECAST_REFRESH_SEC", "3600"))
 
-# ── In-memory caches ──────────────────────────────────────────────────────────
-_weekly_summary_cache: dict[str, Any] = {}   # {"ts": float, "data": dict}
-_CACHE_TTL = 3600  # 1 hour
+_active_redis_url = get_active_redis_url()
+limiter = Limiter(key_func=get_remote_address, storage_uri=_active_redis_url or "memory://")
 
-# ── Chat memory (Postgres-backed — see setup_db.py for chat_turns / user_chat_state) ──
-def _get_history(session_id: str, limit: int = 20) -> list[dict]:
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+def _query_all(sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     engine = get_engine()
     with engine.connect() as conn:
-        rows = conn.execute(
-            text(
-                """
-                SELECT question, sql_query AS sql, answer
-                FROM chat_turns
-                WHERE session_id = :sid
-                ORDER BY id DESC
-                LIMIT :limit
-                """
-            ),
-            {"sid": session_id, "limit": limit},
-        ).mappings().all()
-    return [dict(r) for r in reversed(rows)]
+        rows = conn.execute(text(sql), params or {}).mappings().all()
+    return [dict(r) for r in rows]
+
+
+def _hydrate_snapshots_from_db() -> None:
+    """Seed StateStore with latest DB prices so /market/live is instant on boot."""
+    rows = _query_all(
+        """
+        WITH latest_1m AS (
+            SELECT DISTINCT ON (symbol, exchange)
+                symbol, exchange, bucket_ts, close, spread_avg
+            FROM candles_1m
+            ORDER BY symbol, exchange, bucket_ts DESC
+        ),
+        latest_1h AS (
+            SELECT symbol, exchange, bucket_ts, close, quote_volume,
+                   ROW_NUMBER() OVER (PARTITION BY symbol, exchange ORDER BY bucket_ts DESC) AS rn
+            FROM candles_1h
+        ),
+        cur_1h AS (SELECT symbol, exchange, close FROM latest_1h WHERE rn = 1),
+        prev_24h AS (SELECT symbol, exchange, close AS open_24h FROM latest_1h WHERE rn = 25),
+        vol_24h AS (
+            SELECT symbol, exchange, SUM(quote_volume) AS vol_24h
+            FROM latest_1h WHERE rn <= 24 GROUP BY symbol, exchange
+        )
+        SELECT a.symbol, a.name, a.category, e.exchange,
+               COALESCE(m.close, c.close) AS price,
+               m.spread_avg,
+               COALESCE(m.bucket_ts, now()) AS ts,
+               p.open_24h,
+               v.vol_24h
+        FROM assets a
+        CROSS JOIN (VALUES ('coinbase'), ('kraken')) AS e(exchange)
+        LEFT JOIN latest_1m m ON m.symbol = a.symbol AND m.exchange = e.exchange
+        LEFT JOIN cur_1h c ON c.symbol = a.symbol AND c.exchange = e.exchange
+        LEFT JOIN prev_24h p ON p.symbol = a.symbol AND p.exchange = e.exchange
+        LEFT JOIN vol_24h v ON v.symbol = a.symbol AND v.exchange = e.exchange
+        WHERE COALESCE(m.close, c.close) IS NOT NULL
+        """
+    )
+    for r in rows:
+        price = float(r["price"])
+        open_24h = float(r["open_24h"]) if r["open_24h"] else None
+        chg = round((price - open_24h) / open_24h * 100.0, 3) if open_24h and open_24h > 0 else None
+        state.set_snapshot(
+            r["exchange"],
+            r["symbol"],
+            {
+                "symbol": r["symbol"],
+                "exchange": r["exchange"],
+                "price": price,
+                "size": 0.0,
+                "bid": None,
+                "ask": None,
+                "spread_pct": float(r["spread_avg"]) if r["spread_avg"] is not None else None,
+                "open_24h": open_24h,
+                "volume_24h": float(r["vol_24h"]) if r["vol_24h"] is not None else None,
+                "change_24h_pct": chg,
+                "ts": r["ts"].isoformat() if r["ts"] else datetime.now(timezone.utc).isoformat(),
+            },
+        )
+
+
+def _is_safe_select(sql: str) -> bool:
+    """Compatibility helper backed by sqlglot AST validation."""
+    return is_safe_select(sql)
+
+
+def _extract_sql(raw: str) -> str:
+    match = re.search(r"```(?:sql)?\s*(.*?)```", raw, re.DOTALL | re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+    match = re.search(r"((?:WITH|SELECT)\b.*?)(?:;|$)", raw, re.DOTALL | re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+    return raw.strip()
+
+
+def _llm_client() -> OpenAI:
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        raise HTTPException(status_code=500, detail="GROQ_API_KEY is not set")
+    return OpenAI(api_key=api_key, base_url=GROQ_BASE_URL)
+
+
+# ── Chat memory (Postgres-backed) ─────────────────────────────────────────────
+def _get_history(session_id: str, limit: int = 20) -> list[dict]:
+    rows = _query_all(
+        """
+        SELECT question, sql_query AS sql, answer
+        FROM chat_turns
+        WHERE session_id = :sid
+        ORDER BY id DESC
+        LIMIT :limit
+        """,
+        {"sid": session_id, "limit": limit},
+    )
+    return list(reversed(rows))
 
 
 def _remember_turn(session_id: str, question: str, sql: str, answer: str = "") -> None:
@@ -84,162 +191,167 @@ def _remember_turn(session_id: str, question: str, sql: str, answer: str = "") -
         )
 
 
-# ── DB schema for LLM context ─────────────────────────────────────────────────
+# ── Dynamic DB schema context for LLM ─────────────────────────────────────────
 DB_SCHEMA = """
-Table: sales
-Columns:
-  row_id         INTEGER
-  order_id       TEXT
-  order_date     DATE
-  ship_date      DATE
-  ship_mode      TEXT
-  customer_id    TEXT
-  customer_name  TEXT
-  segment        TEXT   -- 'Consumer', 'Corporate', 'Home Office'
-  country        TEXT
-  city           TEXT
-  state          TEXT
-  postal_code    TEXT
-  region         TEXT   -- 'East', 'West', 'Central', 'South'
-  product_id     TEXT
-  category       TEXT   -- 'Furniture', 'Office Supplies', 'Technology'
-  sub_category   TEXT
-  product_name   TEXT
-  sales          REAL
-
-This is a PostgreSQL database. Useful date functions:
-  to_char(order_date, 'YYYY-MM')       -- year-month
-  to_char(order_date, 'YYYY')          -- year
-  EXTRACT(YEAR FROM order_date)        -- year as number
+Tables (PostgreSQL — ONLY these analytics tables are allowed):
+  assets(symbol PK, name, base_currency, quote_currency, category, coinbase_id, kraken_rest_pair, kraken_ws_symbol, is_active)
+    -- category values: 'Layer 1', 'Payments', 'Layer 2', 'DeFi', 'AI & DePIN', 'Meme', 'Gaming', 'Stablecoin'
+  candles_1m(symbol, exchange, bucket_ts, open, high, low, close, volume, quote_volume, trade_count, spread_avg)
+  candles_1h(symbol, exchange, bucket_ts, open, high, low, close, volume, quote_volume, trade_count, spread_avg)
+  candles_1d(symbol, exchange, bucket_ts, open, high, low, close, volume, quote_volume, trade_count, spread_avg)
+    -- exchange values: 'coinbase', 'kraken'
+    -- quote_volume is USD volume (always use quote_volume when comparing volume across coins!)
+  anomalies(symbol, exchange, timeframe, bucket_ts, metric, actual_value, expected_value, z_score, direction, deviation_pct)
+    -- metric: 'return_pct' | 'quote_volume'; direction: 'spike' | 'drop'
+  forecasts(run_at, symbol, timeframe, horizon_periods, target_ts, yhat, yhat_lower, yhat_upper)
+  stream_health(exchange, last_tick_at, ticks_per_min, status, updated_at)
 """
 
-_date_range_cache: Optional[tuple[str, str]] = None
 
-
-def _date_range() -> tuple[str, str]:
-    """Min/max order_date in the Superstore table (historical, not today)."""
-    global _date_range_cache
-    if _date_range_cache is None:
-        engine = get_engine()
-        with engine.connect() as conn:
-            row = conn.execute(
-                text("SELECT MIN(order_date), MAX(order_date) FROM sales")
-            ).first()
-        min_d = str(row[0]) if row and row[0] else "2015-01-01"
-        max_d = str(row[1]) if row and row[1] else "2018-12-31"
-        _date_range_cache = (min_d, max_d)
-    return _date_range_cache
+def _data_freshness() -> tuple[str, str]:
+    cached = state.cache_get("meta:freshness")
+    if cached:
+        return tuple(cached)
+    rows = _query_all("SELECT MIN(bucket_ts) AS min_ts, MAX(bucket_ts) AS max_ts FROM candles_1h")
+    min_ts = str(rows[0]["min_ts"]) if rows and rows[0]["min_ts"] else "unknown"
+    max_ts = str(rows[0]["max_ts"]) if rows and rows[0]["max_ts"] else "unknown"
+    state.cache_set("meta:freshness", [min_ts, max_ts], ttl_sec=60.0)
+    return min_ts, max_ts
 
 
 def _sql_prompt(question: str, history: list[dict]) -> str:
-    min_d, max_d = _date_range()
-    max_year = max_d[:4]
-    max_month = max_d[:7]
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    min_ts, max_ts = _data_freshness()
     history_text = ""
     if history:
         history_text = "\nPrevious conversation turns:\n"
         for h in history[-6:]:
             history_text += f"Q: {h['question']}\nSQL: {h['sql']}\n\n"
-    return f"""You are a PostgreSQL expert. Given the schema below, generate ONE valid read-only SELECT query to answer the user's question.
+    return f"""You are a PostgreSQL crypto market analyst. Generate ONE valid read-only SELECT query answering the user's question.
 Return ONLY the SQL inside a ```sql code block. No explanation.
 
-Schema:
 {DB_SCHEMA}
 {history_text}
-DATE RULES (critical — wrong dates return 0 rows):
-- This table is historical Superstore data from {min_d} to {max_d} only (years 2015–2018).
-- NEVER use date('now'), CURRENT_DATE, or today's calendar year. The data is not live.
-- "last year" / "this year" / "recent year" = {max_year} (the latest year in the data).
-- "last month" / "recent month" = {max_month}.
-- Filter years with to_char(order_date, 'YYYY') = '{max_year}' (or the year the user named).
+TIME CONTEXT:
+- Current UTC time: {now_iso}
+- Latest hourly candle in database: {max_ts} (earliest hourly candle: {min_ts}).
+- Daily candles span ~1–2 years; 1m candles span recent live window.
+- Use `NOW() - INTERVAL '...'` or subqueries against `MAX(bucket_ts)` for recent windows.
+- Default `exchange = 'coinbase'` unless the user asks to compare exchanges.
+- Always use `quote_volume` (USD) instead of raw `volume` when comparing different coins.
 
 User question: {question}"""
 
 
-# ── FastAPI app ───────────────────────────────────────────────────────────────
+# ── Background tasks (Live stream + Prophet worker) ───────────────────────────
+async def _on_ingestion_event(topic: str, payload: dict[str, Any]) -> None:
+    if topic == TOPIC_TICKS_RAW:
+        state.set_snapshot(payload["exchange"], payload["symbol"], payload)
+        await state.publish_event({"type": "tick", "data": payload})
+    elif topic == TOPIC_CANDLES_1M:
+        await state.publish_event({"type": "candle_1m", "data": payload})
+    elif topic == TOPIC_ALERTS_ANOMALIES:
+        await state.publish_event({"type": "anomaly", "data": payload})
+
+
+async def _forecast_worker_loop(stop_event: asyncio.Event) -> None:
+    """Refresh Prophet forecasts periodically without blocking FastAPI requests."""
+    await asyncio.sleep(3)
+    while not stop_event.is_set():
+        try:
+            avail = await asyncio.to_thread(list_available_forecasts)
+            have_keys = {(a["symbol"], a["timeframe"]) for a in avail}
+            if len(have_keys) == 0:
+                logger.info("Seeding initial Prophet forecasts in background...")
+                res = await asyncio.to_thread(compute_forecast_batch)
+                logger.info("Initial forecast batch done: %s", res)
+            else:
+                logger.info("Refreshing Prophet forecasts in background...")
+                res = await asyncio.to_thread(compute_forecast_batch)
+                logger.info("Forecast refresh done: %s", res)
+        except Exception as exc:
+            logger.warning("Forecast worker error: %s", exc)
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=FORECAST_REFRESH_SEC)
+        except asyncio.TimeoutError:
+            pass
+
+
+# ── FastAPI app & lifespan ────────────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     try:
         engine = get_engine()
         with engine.connect() as conn:
-            conn.execute(text("SELECT 1 FROM sales LIMIT 1"))
+            conn.execute(text("SELECT 1 FROM assets LIMIT 1"))
     except Exception as e:
         raise RuntimeError(
-            f"Could not reach the `sales` table in Postgres ({e}). "
-            "Set DATABASE_URL in backend/.env and run: python setup_db.py"
+            f"Could not reach `assets` table in Postgres ({e}). "
+            "Set DATABASE_URL in backend/.env and run: python backfill_crypto.py"
         )
-    yield
+
+    await asyncio.to_thread(_hydrate_snapshots_from_db)
+    await state.start_pubsub()
+
+    stop_event = asyncio.Event()
+    tasks: list[asyncio.Task] = []
+    bus = None
+    producer = None
+    consumer = None
+
+    enable_stream = os.getenv("ENABLE_LIVE_STREAM", "true").lower() in ("1", "true", "yes")
+    if enable_stream:
+        bus = get_event_bus()
+        await bus.start()
+        producer = MarketProducer(bus)
+        consumer = MarketConsumer(bus, flush_interval_sec=10.0, on_event=_on_ingestion_event)
+        tasks.append(asyncio.create_task(producer.run(), name="ws-producer"))
+        tasks.append(asyncio.create_task(consumer.run(), name="ws-consumer"))
+
+    enable_forecasts = os.getenv("ENABLE_FORECAST_WORKER", "true").lower() in ("1", "true", "yes")
+    if enable_forecasts:
+        tasks.append(asyncio.create_task(_forecast_worker_loop(stop_event), name="prophet-worker"))
+
+    app.state.stream_mode = bus.mode if bus else "disabled"
+    try:
+        yield
+    finally:
+        stop_event.set()
+        if producer:
+            producer.stop()
+        if consumer:
+            consumer.stop()
+        if bus:
+            await bus.stop()
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if consumer:
+            try:
+                await consumer.flush_once()
+            except Exception:
+                pass
+        await state.stop_pubsub()
 
 
-app = FastAPI(title="Sales Intelligence API", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="Pulse Crypto Market Intelligence API", version="3.0.0", lifespan=lifespan)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
+cors_origins = [
+    o.strip()
+    for o in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
+    if o.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-# ── Helpers ───────────────────────────────────────────────────────────────────
-def _is_safe_select(sql: str) -> bool:
-    """Return True only if sql is a single SELECT statement."""
-    cleaned = sql.strip().rstrip(";")
-    # Strip comments
-    cleaned = re.sub(r"--[^\n]*", "", cleaned)
-    cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.DOTALL)
-    cleaned = cleaned.strip()
-
-    forbidden = re.compile(
-        r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|TRUNCATE|ATTACH|DETACH|PRAGMA|VACUUM)\b",
-        re.IGNORECASE,
-    )
-    if forbidden.search(cleaned):
-        return False
-    if not cleaned.upper().startswith("SELECT"):
-        return False
-    # Multiple statements via semicolon
-    if ";" in cleaned:
-        return False
-    return True
-
-
-def _run_query(sql: str, limit: int = 200) -> list[dict]:
-    """Execute a read-only SELECT and return rows as dicts."""
-    # Inject LIMIT if not present
-    stripped = sql.strip().rstrip(";")
-    if not re.search(r"\bLIMIT\b", stripped, re.IGNORECASE):
-        stripped = f"{stripped} LIMIT {limit}"
-    engine = get_engine()
-    with engine.connect() as conn:
-        # exec_driver_sql (not text()) — LLM-generated SQL may contain literal
-        # colons (e.g. Postgres `::type` casts, time strings) that text()
-        # would otherwise try to parse as bind parameters.
-        rows = conn.exec_driver_sql(stripped).mappings().all()
-    return [dict(r) for r in rows]
-
-
-def _llm_client() -> OpenAI:
-    api_key = os.getenv("GROQ_API_KEY")
-    if not api_key:
-        raise HTTPException(status_code=500, detail="GROQ_API_KEY is not set")
-    return OpenAI(api_key=api_key, base_url=GROQ_BASE_URL)
-
-
-def _extract_sql(text: str) -> str:
-    """Pull the first SQL block from LLM output."""
-    # Try ```sql ... ``` block first
-    match = re.search(r"```(?:sql)?\s*(.*?)```", text, re.DOTALL | re.IGNORECASE)
-    if match:
-        return match.group(1).strip()
-    # Fallback: first SELECT ... encountered
-    match = re.search(r"(SELECT\b.*?)(?:;|$)", text, re.DOTALL | re.IGNORECASE)
-    if match:
-        return match.group(1).strip()
-    return text.strip()
 
 
 # ── Auth endpoints ────────────────────────────────────────────────────────────
@@ -263,123 +375,568 @@ async def me(current_user: User = Depends(get_current_user)):
     return current_user
 
 
-# ── Metrics endpoints ─────────────────────────────────────────────────────────
-def _query_all(sql: str) -> list[dict]:
+# ── Live WebSocket & SSE streaming ────────────────────────────────────────────
+@app.websocket("/ws/live")
+async def ws_live(websocket: WebSocket):
+    """
+    Push initial snapshots + real-time Coinbase/Kraken ticks, 1m candles, and anomalies.
+    Optional query param: ?symbols=BTC-USD,ETH-USD
+    """
+    await websocket.accept()
+    symbols_param = websocket.query_params.get("symbols", "")
+    filter_syms = {s.strip().upper() for s in symbols_param.split(",") if s.strip()} or None
+
+    initial = state.all_snapshots()
+    if filter_syms:
+        initial = [s for s in initial if s.get("symbol") in filter_syms]
+    await websocket.send_json({"type": "snapshot", "data": initial})
+
+    try:
+        async for event in state.subscribe():
+            if filter_syms:
+                ev_sym = (event.get("data") or {}).get("symbol")
+                if ev_sym and ev_sym not in filter_syms:
+                    continue
+            await websocket.send_json(event)
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+
+
+@app.get("/stream/live")
+async def sse_live(symbols: str = ""):
+    """Server-Sent Events alternative to /ws/live."""
+    filter_syms = {s.strip().upper() for s in symbols.split(",") if s.strip()} or None
+
+    async def gen():
+        initial = state.all_snapshots()
+        if filter_syms:
+            initial = [s for s in initial if s.get("symbol") in filter_syms]
+        yield f"data: {json.dumps({'type': 'snapshot', 'data': initial})}\n\n"
+        async for event in state.subscribe():
+            if filter_syms:
+                ev_sym = (event.get("data") or {}).get("symbol")
+                if ev_sym and ev_sym not in filter_syms:
+                    continue
+            yield f"data: {json.dumps(event)}\n\n"
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+# ── Market Analytics endpoints ────────────────────────────────────────────────
+@app.get("/market/assets")
+@limiter.limit("60/minute")
+async def market_assets(request: Request, current_user: User = Depends(get_current_user)):
+    cached = state.cache_get("market:assets")
+    if cached is not None:
+        return cached
+    rows = _query_all(
+        """
+        SELECT symbol, name, base_currency, quote_currency, category,
+               coinbase_id, kraken_rest_pair, kraken_ws_symbol
+        FROM assets
+        WHERE is_active = TRUE
+        ORDER BY category, symbol
+        """
+    )
+    state.cache_set("market:assets", rows, ttl_sec=300.0)
+    return rows
+
+
+@app.get("/market/live")
+@limiter.limit("120/minute")
+async def market_live(request: Request, current_user: User = Depends(get_current_user)):
+    """Merged live ticker view across Coinbase & Kraken for all 30 assets."""
+    assets = await market_assets(request, current_user)
+    health = _query_all("SELECT exchange, last_tick_at, ticks_per_min, status FROM stream_health")
+    out = []
+    for a in assets:
+        sym = a["symbol"]
+        cb = state.get_snapshot("coinbase", sym)
+        kr = state.get_snapshot("kraken", sym)
+        primary = cb or kr or {}
+        cb_p = cb["price"] if cb else None
+        kr_p = kr["price"] if kr else None
+        arb_diff_pct = (
+            round((cb_p - kr_p) / kr_p * 100.0, 4)
+            if cb_p and kr_p and kr_p > 0
+            else None
+        )
+        out.append(
+            {
+                "symbol": sym,
+                "name": a["name"],
+                "category": a["category"],
+                "price": primary.get("price"),
+                "coinbase_price": cb_p,
+                "kraken_price": kr_p,
+                "exchange_diff_pct": arb_diff_pct,
+                "spread_pct": primary.get("spread_pct"),
+                "change_24h_pct": primary.get("change_24h_pct"),
+                "volume_24h": primary.get("volume_24h"),
+                "ts": primary.get("ts"),
+            }
+        )
+    return {
+        "assets": out,
+        "health": [
+            {
+                "exchange": h["exchange"],
+                "last_tick_at": h["last_tick_at"].isoformat() if h["last_tick_at"] else None,
+                "ticks_per_min": float(h["ticks_per_min"]),
+                "status": h["status"],
+            }
+            for h in health
+        ],
+        "stream_status": state.status(),
+    }
+
+
+@app.get("/market/candles")
+@limiter.limit("60/minute")
+async def market_candles(
+    request: Request,
+    symbol: str = "BTC-USD",
+    timeframe: str = "1h",
+    exchange: str = "coinbase",
+    limit: int = Query(default=200, ge=10, le=750),
+    current_user: User = Depends(get_current_user),
+):
+    if timeframe not in CANDLE_TABLES:
+        raise HTTPException(status_code=400, detail="timeframe must be 1m, 1h, or 1d")
+    if exchange not in ("coinbase", "kraken"):
+        raise HTTPException(status_code=400, detail="exchange must be coinbase or kraken")
+
+    sym = symbol.upper()
+    table = CANDLE_TABLES[timeframe]
+    rows = _query_all(
+        f"""
+        SELECT bucket_ts, open, high, low, close, volume, quote_volume, trade_count, spread_avg
+        FROM (
+            SELECT bucket_ts, open, high, low, close, volume, quote_volume, trade_count, spread_avg
+            FROM {table}
+            WHERE symbol = :sym AND exchange = :ex
+            ORDER BY bucket_ts DESC
+            LIMIT :lim
+        ) sub
+        ORDER BY bucket_ts ASC
+        """,
+        {"sym": sym, "ex": exchange, "lim": limit},
+    )
+    return [
+        {
+            "ts": r["bucket_ts"].isoformat(),
+            "label": (
+                r["bucket_ts"].strftime("%H:%M")
+                if timeframe == "1m"
+                else r["bucket_ts"].strftime("%b %d %H:%M")
+                if timeframe == "1h"
+                else r["bucket_ts"].strftime("%b %d")
+            ),
+            "open": float(r["open"]),
+            "high": float(r["high"]),
+            "low": float(r["low"]),
+            "close": float(r["close"]),
+            "volume": float(r["volume"]),
+            "quote_volume": float(r["quote_volume"]),
+            "trade_count": int(r["trade_count"]),
+            "spread_avg": float(r["spread_avg"]) if r["spread_avg"] is not None else None,
+        }
+        for r in rows
+    ]
+
+
+@app.get("/market/spreads")
+@limiter.limit("60/minute")
+async def market_spreads(request: Request, current_user: User = Depends(get_current_user)):
+    """Cross-exchange price difference (Coinbase vs Kraken) across all 30 pairs."""
+    cached = state.cache_get("market:spreads")
+    if cached is not None:
+        return cached
+    rows = _query_all(
+        """
+        WITH latest AS (
+            SELECT DISTINCT ON (symbol, exchange)
+                symbol, exchange, close, spread_avg, bucket_ts
+            FROM candles_1h
+            ORDER BY symbol, exchange, bucket_ts DESC
+        )
+        SELECT a.symbol, a.name, a.category,
+               cb.close AS coinbase_price,
+               kr.close AS kraken_price,
+               cb.spread_avg AS coinbase_spread_pct,
+               kr.spread_avg AS kraken_spread_pct,
+               CASE WHEN kr.close > 0
+                    THEN ROUND(((cb.close - kr.close) / kr.close * 100)::numeric, 4)
+                    ELSE 0 END AS diff_pct
+        FROM assets a
+        JOIN latest cb ON cb.symbol = a.symbol AND cb.exchange = 'coinbase'
+        JOIN latest kr ON kr.symbol = a.symbol AND kr.exchange = 'kraken'
+        ORDER BY ABS(cb.close - kr.close) / NULLIF(kr.close, 0) DESC
+        """
+    )
+    out = [
+        {
+            "symbol": r["symbol"],
+            "name": r["name"],
+            "category": r["category"],
+            "coinbase_price": float(r["coinbase_price"]),
+            "kraken_price": float(r["kraken_price"]),
+            "diff_pct": float(r["diff_pct"]),
+            "abs_diff_pct": abs(float(r["diff_pct"])),
+            "coinbase_spread_pct": float(r["coinbase_spread_pct"]) if r["coinbase_spread_pct"] is not None else None,
+            "kraken_spread_pct": float(r["kraken_spread_pct"]) if r["kraken_spread_pct"] is not None else None,
+        }
+        for r in rows
+    ]
+    state.cache_set("market:spreads", out, ttl_sec=30.0)
+    return out
+
+
+@app.get("/market/sectors")
+@limiter.limit("60/minute")
+async def market_sectors(request: Request, current_user: User = Depends(get_current_user)):
+    """Sector dominance: 24h USD volume, avg 24h return %, pair count, leader."""
+    cached = state.cache_get("market:sectors")
+    if cached is not None:
+        return cached
+    rows = _query_all(
+        """
+        WITH ranked AS (
+            SELECT symbol, bucket_ts, close, quote_volume,
+                   ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY bucket_ts DESC) AS rn
+            FROM candles_1h
+            WHERE exchange = 'coinbase'
+        ),
+        latest AS (SELECT symbol, close FROM ranked WHERE rn = 1),
+        prev24 AS (SELECT symbol, close AS prev_close FROM ranked WHERE rn = 25),
+        vol24 AS (
+            SELECT symbol, SUM(quote_volume) AS vol_24h
+            FROM ranked WHERE rn <= 24 GROUP BY symbol
+        ),
+        joined AS (
+            SELECT a.symbol, a.category,
+                   COALESCE(v.vol_24h, 0) AS vol_24h,
+                   CASE WHEN p.prev_close > 0
+                        THEN (l.close - p.prev_close) / p.prev_close * 100.0
+                        ELSE 0 END AS chg_24h
+            FROM assets a
+            JOIN latest l ON l.symbol = a.symbol
+            LEFT JOIN prev24 p ON p.symbol = a.symbol
+            LEFT JOIN vol24 v ON v.symbol = a.symbol
+        )
+        SELECT category,
+               COUNT(*) AS pair_count,
+               ROUND(SUM(vol_24h)::numeric, 2) AS total_volume_24h,
+               ROUND(AVG(chg_24h)::numeric, 2) AS avg_change_24h_pct,
+               (ARRAY_AGG(symbol ORDER BY chg_24h DESC))[1] AS top_performer,
+               ROUND(MAX(chg_24h)::numeric, 2) AS top_change_pct
+        FROM joined
+        GROUP BY category
+        ORDER BY total_volume_24h DESC
+        """
+    )
+    total_vol = sum(float(r["total_volume_24h"] or 0) for r in rows) or 1.0
+    out = [
+        {
+            "category": r["category"],
+            "pair_count": int(r["pair_count"]),
+            "total_volume_24h": float(r["total_volume_24h"] or 0),
+            "volume_share_pct": round(float(r["total_volume_24h"] or 0) / total_vol * 100.0, 2),
+            "avg_change_24h_pct": float(r["avg_change_24h_pct"] or 0),
+            "top_performer": r["top_performer"],
+            "top_change_pct": float(r["top_change_pct"] or 0),
+        }
+        for r in rows
+    ]
+    state.cache_set("market:sectors", out, ttl_sec=60.0)
+    return out
+
+
+@app.get("/market/movers")
+@limiter.limit("60/minute")
+async def market_movers(
+    request: Request,
+    limit: int = Query(default=10, ge=3, le=30),
+    current_user: User = Depends(get_current_user),
+):
+    """Top gainers, top losers, and top volume coins over last 24h."""
+    cache_key = f"market:movers:{limit}"
+    cached = state.cache_get(cache_key)
+    if cached is not None:
+        return cached
+    rows = _query_all(
+        """
+        WITH ranked AS (
+            SELECT symbol, bucket_ts, close, quote_volume,
+                   ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY bucket_ts DESC) AS rn
+            FROM candles_1h
+            WHERE exchange = 'coinbase'
+        ),
+        latest AS (SELECT symbol, close AS price FROM ranked WHERE rn = 1),
+        prev24 AS (SELECT symbol, close AS prev_price FROM ranked WHERE rn = 25),
+        vol24 AS (
+            SELECT symbol, SUM(quote_volume) AS vol_24h
+            FROM ranked WHERE rn <= 24 GROUP BY symbol
+        )
+        SELECT a.symbol, a.name, a.category, l.price,
+               CASE WHEN p.prev_price > 0
+                    THEN ROUND(((l.price - p.prev_price) / p.prev_price * 100)::numeric, 2)
+                    ELSE 0 END AS change_24h_pct,
+               ROUND(COALESCE(v.vol_24h, 0)::numeric, 2) AS volume_24h
+        FROM assets a
+        JOIN latest l ON l.symbol = a.symbol
+        LEFT JOIN prev24 p ON p.symbol = a.symbol
+        LEFT JOIN vol24 v ON v.symbol = a.symbol
+        """
+    )
+    items = [
+        {
+            "symbol": r["symbol"],
+            "name": r["name"],
+            "category": r["category"],
+            "price": float(r["price"]),
+            "change_24h_pct": float(r["change_24h_pct"] or 0),
+            "volume_24h": float(r["volume_24h"] or 0),
+        }
+        for r in rows
+    ]
+    out = {
+        "gainers": sorted(items, key=lambda x: x["change_24h_pct"], reverse=True)[:limit],
+        "losers": sorted(items, key=lambda x: x["change_24h_pct"])[:limit],
+        "by_volume": sorted(items, key=lambda x: x["volume_24h"], reverse=True)[:limit],
+    }
+    state.cache_set(cache_key, out, ttl_sec=30.0)
+    return out
+
+
+@app.get("/market/scatter")
+@limiter.limit("60/minute")
+async def market_scatter(
+    request: Request,
+    days: int = Query(default=30, ge=7, le=180),
+    current_user: User = Depends(get_current_user),
+):
+    """Volatility (daily return stddev %) vs. avg daily USD volume vs. period return %."""
+    cache_key = f"market:scatter:{days}"
+    cached = state.cache_get(cache_key)
+    if cached is not None:
+        return cached
     engine = get_engine()
     with engine.connect() as conn:
-        rows = conn.execute(text(sql)).mappings().all()
-    return [dict(r) for r in rows]
+        df = pd.read_sql_query(
+            text(
+                """
+                SELECT c.symbol, a.name, a.category, c.bucket_ts, c.close, c.quote_volume
+                FROM candles_1d c
+                JOIN assets a ON a.symbol = c.symbol
+                WHERE c.exchange = 'coinbase'
+                  AND c.bucket_ts >= (SELECT MAX(bucket_ts) - (:days || ' days')::interval FROM candles_1d)
+                ORDER BY c.symbol, c.bucket_ts
+                """
+            ),
+            conn,
+            params={"days": days},
+        )
+    out = []
+    if not df.empty:
+        for (sym, name, cat), g in df.groupby(["symbol", "name", "category"]):
+            g = g.sort_values("bucket_ts")
+            if len(g) < 5:
+                continue
+            rets = g["close"].pct_change().dropna() * 100.0
+            total_ret = (g["close"].iloc[-1] - g["close"].iloc[0]) / g["close"].iloc[0] * 100.0
+            out.append(
+                {
+                    "symbol": sym,
+                    "name": name,
+                    "category": cat,
+                    "volatility_pct": round(float(rets.std()), 2),
+                    "avg_daily_volume": round(float(g["quote_volume"].mean()), 2),
+                    "return_pct": round(float(total_ret), 2),
+                    "price": float(g["close"].iloc[-1]),
+                }
+            )
+    state.cache_set(cache_key, out, ttl_sec=120.0)
+    return out
 
 
-@app.get("/metrics/monthly-revenue")
+@app.get("/market/correlations")
+@limiter.limit("30/minute")
+async def market_correlations(
+    request: Request,
+    days: int = Query(default=30, ge=7, le=180),
+    symbols: str = "BTC-USD,ETH-USD,SOL-USD,XRP-USD,ADA-USD,DOGE-USD,LINK-USD,AAVE-USD,AVAX-USD,TAO-USD",
+    current_user: User = Depends(get_current_user),
+):
+    """Pearson correlation matrix of daily returns across selected pairs (for heatmap)."""
+    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()][:12]
+    cache_key = f"market:corr:{days}:{','.join(sym_list)}"
+    cached = state.cache_get(cache_key)
+    if cached is not None:
+        return cached
+    engine = get_engine()
+    with engine.connect() as conn:
+        df = pd.read_sql_query(
+            text(
+                """
+                SELECT symbol, bucket_ts, close
+                FROM candles_1d
+                WHERE exchange = 'coinbase'
+                  AND symbol = ANY(:syms)
+                  AND bucket_ts >= (SELECT MAX(bucket_ts) - (:days || ' days')::interval FROM candles_1d)
+                ORDER BY bucket_ts
+                """
+            ),
+            conn,
+            params={"syms": sym_list, "days": days},
+        )
+    if df.empty:
+        return {"symbols": [], "matrix": []}
+    pivot = df.pivot_table(index="bucket_ts", columns="symbol", values="close").sort_index()
+    rets = pivot.pct_change().dropna(how="all")
+    corr = rets.corr().round(3).fillna(0.0)
+    ordered = [s for s in sym_list if s in corr.columns]
+    matrix = [[float(corr.loc[r, c]) for c in ordered] for r in ordered]
+    result = {"symbols": ordered, "days": days, "matrix": matrix}
+    state.cache_set(cache_key, result, ttl_sec=180.0)
+    return result
+
+
+@app.get("/market/anomalies")
 @limiter.limit("60/minute")
-async def monthly_revenue(request: Request, current_user: User = Depends(get_current_user)):
-    return _query_all(
-        """
-        SELECT
-            to_char(order_date, 'YYYY-MM') AS month,
-            ROUND(SUM(sales)::numeric, 2) AS revenue
-        FROM sales
-        WHERE order_date IS NOT NULL
-        GROUP BY month
-        ORDER BY month
-        """
-    )
+async def market_anomalies(
+    request: Request,
+    symbol: Optional[str] = None,
+    timeframe: Optional[str] = None,
+    direction: Optional[str] = None,
+    limit: int = Query(default=40, ge=1, le=200),
+    current_user: User = Depends(get_current_user),
+):
+    return get_anomalies(limit=limit, symbol=symbol, timeframe=timeframe, direction=direction)
 
 
-@app.get("/metrics/region-breakdown")
+@app.get("/market/health")
 @limiter.limit("60/minute")
-async def region_breakdown(request: Request, current_user: User = Depends(get_current_user)):
-    return _query_all(
-        """
-        SELECT
-            region,
-            ROUND(SUM(sales)::numeric, 2) AS sales,
-            COUNT(DISTINCT order_id) AS orders
-        FROM sales
-        GROUP BY region
-        ORDER BY sales DESC
-        """
-    )
+async def market_health(request: Request, current_user: User = Depends(get_current_user)):
+    rows = _query_all("SELECT exchange, last_tick_at, ticks_per_min, status, updated_at FROM stream_health")
+    return {
+        "exchanges": [
+            {
+                "exchange": r["exchange"],
+                "last_tick_at": r["last_tick_at"].isoformat() if r["last_tick_at"] else None,
+                "ticks_per_min": float(r["ticks_per_min"]),
+                "status": r["status"],
+            }
+            for r in rows
+        ],
+        "stream": state.status(),
+        "readonly_role": is_dedicated_readonly_role_configured(),
+    }
 
 
-@app.get("/metrics/top-products")
+# ── Forecasting endpoints ─────────────────────────────────────────────────────
+@app.get("/forecast/summary/available")
 @limiter.limit("60/minute")
-async def top_products(request: Request, current_user: User = Depends(get_current_user)):
-    return _query_all(
-        """
-        SELECT
-            product_name,
-            sub_category,
-            ROUND(SUM(sales)::numeric, 2) AS total_sales,
-            COUNT(*) AS units_sold
-        FROM sales
-        GROUP BY product_name, sub_category
-        ORDER BY total_sales DESC
-        LIMIT 10
-        """
-    )
+async def forecast_available(request: Request, current_user: User = Depends(get_current_user)):
+    return list_available_forecasts()
 
 
-@app.get("/metrics/mom-growth")
+@app.get("/forecast/{symbol}")
 @limiter.limit("60/minute")
-async def mom_growth(request: Request, current_user: User = Depends(get_current_user)):
-    data = _query_all(
-        """
-        SELECT
-            to_char(order_date, 'YYYY-MM') AS month,
-            ROUND(SUM(sales)::numeric, 2) AS revenue
-        FROM sales
-        WHERE order_date IS NOT NULL
-        GROUP BY month
-        ORDER BY month
-        """
-    )
-    results = []
-    for i, row in enumerate(data):
-        prev_revenue = data[i - 1]["revenue"] if i > 0 else None
-        growth = None
-        if prev_revenue and prev_revenue != 0:
-            growth = round(float(row["revenue"] - prev_revenue) / float(prev_revenue) * 100, 2)
-        results.append({**row, "mom_growth_pct": growth})
-    return results
+async def forecast_symbol(
+    request: Request,
+    symbol: str,
+    timeframe: str = "1d",
+    current_user: User = Depends(get_current_user),
+):
+    if timeframe not in ("1d", "1h"):
+        raise HTTPException(status_code=400, detail="timeframe must be 1d or 1h")
+    return get_forecast(symbol.upper(), timeframe=timeframe)
 
 
-@app.get("/metrics/category-breakdown")
-@limiter.limit("60/minute")
-async def category_breakdown(request: Request, current_user: User = Depends(get_current_user)):
-    return _query_all(
-        """
-        SELECT
-            category,
-            sub_category,
-            ROUND(SUM(sales)::numeric, 2) AS total_sales,
-            COUNT(DISTINCT order_id) AS orders
-        FROM sales
-        GROUP BY category, sub_category
-        ORDER BY total_sales DESC
-        """
-    )
+@app.post("/forecast/{symbol}/run")
+@limiter.limit("6/minute")
+async def trigger_forecast(
+    request: Request,
+    symbol: str,
+    timeframe: str = "1d",
+    periods: int = Query(default=14, ge=1, le=90),
+    current_user: User = Depends(require_admin),
+):
+    if timeframe not in ("1d", "1h"):
+        raise HTTPException(status_code=400, detail="timeframe must be 1d or 1h")
+    res = await asyncio.to_thread(run_prophet_forecast, symbol.upper(), timeframe, periods)
+    if "error" in res:
+        raise HTTPException(status_code=400, detail=res["error"])
+    return res
 
 
-@app.get("/metrics/segment-breakdown")
-@limiter.limit("60/minute")
-async def segment_breakdown(request: Request, current_user: User = Depends(get_current_user)):
-    return _query_all(
-        """
-        SELECT
-            segment,
-            ROUND(SUM(sales)::numeric, 2) AS total_sales,
-            COUNT(DISTINCT customer_id) AS customers,
-            COUNT(DISTINCT order_id) AS orders
-        FROM sales
-        GROUP BY segment
-        ORDER BY total_sales DESC
-        """
-    )
+# ── Executive AI Summary (cached via StateStore) ──────────────────────────────
+@app.get("/summary/market")
+@app.get("/summary/weekly")
+@limiter.limit("20/minute")
+async def market_summary(request: Request, current_user: User = Depends(get_current_user)):
+    cached = state.cache_get("summary:market")
+    if cached is not None:
+        return cached
+
+    movers = await market_movers(request, limit=5, current_user=current_user)
+    sectors = await market_sectors(request, current_user=current_user)
+    spreads = await market_spreads(request, current_user=current_user)
+    anomalies = get_anomalies(limit=10)
+
+    total_vol_24h = round(sum(s["total_volume_24h"] for s in sectors), 2)
+    top_gainer = movers["gainers"][0] if movers["gainers"] else None
+    top_loser = movers["losers"][0] if movers["losers"] else None
+    top_sector = sectors[0] if sectors else None
+    biggest_spread = spreads[0] if spreads else None
+
+    metrics = {
+        "tracked_pairs": 30,
+        "total_volume_24h_usd": total_vol_24h,
+        "top_gainer": top_gainer,
+        "top_loser": top_loser,
+        "leading_sector": top_sector,
+        "biggest_exchange_spread": biggest_spread,
+        "recent_anomaly_count": len(anomalies),
+    }
+
+    client = _llm_client()
+    prompt = f"""You are a concise crypto market analyst. Write exactly 3 sentences summarizing the live 24h market snapshot below. Be specific with coin symbols, percentages, and USD volume.
+
+Data:
+{json.dumps(metrics, indent=2)}
+
+Rules:
+- Sentence 1: overall 24h USD volume & leading sector
+- Sentence 2: biggest gainer vs biggest loser
+- Sentence 3: notable Coinbase vs Kraken spread or recent anomaly alert
+- No bullet points, no headers, just 3 crisp sentences."""
+
+    try:
+        resp = client.chat.completions.create(
+            model=GROQ_MODEL,
+            max_tokens=220,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.2,
+        )
+        summary_text = (resp.choices[0].message.content or "").strip()
+    except Exception as e:
+        summary_text = f"Summary generation failed: {e}"
+
+    result = {
+        "summary": summary_text,
+        "metrics": metrics,
+        "anomalies": anomalies[:5],
+        "cached_at": time.time(),
+    }
+    state.cache_set("summary:market", result, ttl_sec=SUMMARY_CACHE_TTL)
+    return result
 
 
-# ── AI endpoints ──────────────────────────────────────────────────────────────
+# ── AI Chat endpoints (Phase 6 will upgrade to tool-calling + self-correction + charts) ──
 class QueryRequest(BaseModel):
     question: str
     session_id: Optional[str] = None
@@ -393,16 +950,13 @@ class ChatHistoryBody(BaseModel):
 @app.get("/chat/history")
 @limiter.limit("60/minute")
 async def get_chat_history(request: Request, current_user: User = Depends(get_current_user)):
-    """Return the saved Ask-the-Data transcript for the logged-in user."""
-    engine = get_engine()
-    with engine.connect() as conn:
-        row = conn.execute(
-            text("SELECT session_id, messages FROM user_chat_state WHERE username = :u"),
-            {"u": current_user.username},
-        ).mappings().first()
-    if not row:
+    rows = _query_all(
+        "SELECT session_id, messages FROM user_chat_state WHERE username = :u",
+        {"u": current_user.username},
+    )
+    if not rows:
         return {"session_id": None, "messages": []}
-    return {"session_id": row["session_id"], "messages": row["messages"] or []}
+    return {"session_id": rows[0]["session_id"], "messages": rows[0]["messages"] or []}
 
 
 @app.post("/chat/history")
@@ -412,7 +966,6 @@ async def save_chat_history(
     body: ChatHistoryBody,
     current_user: User = Depends(get_current_user),
 ):
-    """Persist the UI chat transcript so it survives refresh and server restart."""
     engine = get_engine()
     with engine.begin() as conn:
         conn.execute(
@@ -442,90 +995,47 @@ async def nl_query(
     body: QueryRequest,
     current_user: User = Depends(require_admin),
 ):
-    """
-    NL → SQL → Answer pipeline with multi-turn session memory.
-    Returns {sql, result_rows, answer, sentiment, session_id}.
-    """
+    """Tool-calling crypto agent with SQL self-correction, inline chart spec, & server sentiment."""
     client = _llm_client()
     session_id = body.session_id or str(uuid4())
-
     history = _get_history(session_id)
 
-    # ── Step 1: Generate SQL ───────────────────────────────────────────────
-    sql_prompt = _sql_prompt(body.question, history)
-
     try:
-        sql_response = client.chat.completions.create(
-            model=GROQ_MODEL,
-            max_tokens=512,
-            messages=[{"role": "user", "content": sql_prompt}],
-            temperature=0.2,
-        )
-        raw_sql = sql_response.choices[0].message.content or ""
-        sql = _extract_sql(raw_sql)
+        agent_res = await asyncio.to_thread(run_agent_step, client, GROQ_MODEL, body.question, history)
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"SQL generation failed: {e}")
+        raise HTTPException(status_code=502, detail=f"Agent failed: {e}")
 
-    if not _is_safe_select(sql):
-        return {
-            "sql": sql,
-            "result_rows": [],
-            "answer": "The generated query was not a safe SELECT statement and was rejected.",
-            "sentiment": "neutral",
-            "session_id": session_id,
-        }
+    if agent_res["direct_answer"]:
+        answer_text = agent_res["direct_answer"]
+    elif agent_res["error"] and not agent_res["rows"]:
+        answer_text = f"I couldn't complete that lookup: {agent_res['error']}"
+    else:
+        synth_prompt = f"""Question: {body.question}
+Tool used: {agent_res['tool_used']}
+Results (first 20): {json.dumps(agent_res['rows'][:20], default=str, indent=2)}
 
-    # ── Step 2: Execute SQL ────────────────────────────────────────────────
-    try:
-        rows = _run_query(sql)
-    except Exception as e:
-        return {
-            "sql": sql,
-            "result_rows": [],
-            "answer": f"Query execution failed: {str(e)}",
-            "sentiment": "neutral",
-            "session_id": session_id,
-        }
+Write 2-3 clear, concise sentences suitable for a live crypto market dashboard. Lead with the key coin/number. Do not mention SQL."""
+        try:
+            ans_resp = client.chat.completions.create(
+                model=GROQ_MODEL,
+                max_tokens=280,
+                messages=[{"role": "user", "content": synth_prompt}],
+                temperature=0.2,
+            )
+            answer_text = (ans_resp.choices[0].message.content or "").strip()
+        except Exception as e:
+            answer_text = f"Could not generate summary: {e}"
 
-    # ── Step 3: Generate answer + sentiment in one call ───────────────────
-    answer_prompt = f"""Question: {body.question}
-
-SQL used:
-{sql}
-
-Query results (first 20 rows shown):
-{json.dumps(rows[:20], indent=2)}
-
-Answer the question in 2-3 clear, plain-English sentences suitable for a business dashboard.
-Then on a new line, output exactly: SENTIMENT: <positive|negative|neutral>
-Do not include any other text after the SENTIMENT line."""
-
-    try:
-        answer_response = client.chat.completions.create(
-            model=GROQ_MODEL,
-            max_tokens=300,
-            messages=[{"role": "user", "content": answer_prompt}],
-            temperature=0.2,
-        )
-        full_answer = (answer_response.choices[0].message.content or "").strip()
-    except Exception as e:
-        full_answer = f"Could not generate answer: {e}\nSENTIMENT: neutral"
-
-    # Parse answer + sentiment
-    sentiment = "neutral"
-    answer_text = full_answer
-    if "SENTIMENT:" in full_answer:
-        parts = full_answer.rsplit("SENTIMENT:", 1)
-        answer_text = parts[0].strip()
-        raw_sentiment = parts[1].strip().lower()
-        if raw_sentiment in ("positive", "negative", "neutral"):
-            sentiment = raw_sentiment
-
-    _remember_turn(session_id, body.question, sql, answer_text)
+    sentiment = await asyncio.to_thread(classify_sentiment, answer_text, client, GROQ_MODEL)
+    trace_label = agent_res["sql"] or (f"tool:{agent_res['tool_used']}" if agent_res["tool_used"] else "")
+    _remember_turn(session_id, body.question, trace_label, answer_text)
 
     return {
-        "sql": sql,
-        "result_rows": rows,
+        "tool_used": agent_res["tool_used"],
+        "sql": agent_res["sql"],
+        "retried": agent_res["retried"],
+        "result_rows": agent_res["rows"],
+        "chart": agent_res["chart"],
         "answer": answer_text,
         "sentiment": sentiment,
         "session_id": session_id,
@@ -539,62 +1049,55 @@ async def nl_query_stream(
     body: QueryRequest,
     current_user: User = Depends(require_admin),
 ):
-    """
-    Streaming version of /query.
-    Streams the plain-English answer token-by-token via SSE.
-    SQL is generated (non-streaming) first, then the answer is streamed.
-    """
+    """Streaming tool-calling agent (SSE: meta w/ chart -> token -> done w/ server sentiment)."""
     client = _llm_client()
     session_id = body.session_id or str(uuid4())
     history = _get_history(session_id)
 
-    # Step 1: Generate SQL (non-streaming for reliability)
-    sql_prompt = _sql_prompt(body.question, history)
-
     try:
-        sql_msg = client.chat.completions.create(
-            model=GROQ_MODEL,
-            max_tokens=512,
-            messages=[{"role": "user", "content": sql_prompt}],
-            temperature=0.2,
-        )
-        sql = _extract_sql(sql_msg.choices[0].message.content or "")
+        agent_res = await asyncio.to_thread(run_agent_step, client, GROQ_MODEL, body.question, history)
     except Exception as e:
         async def err_gen():
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+            yield f"data: {json.dumps({'type': 'error', 'error': str(e)})}\n\n"
         return StreamingResponse(err_gen(), media_type="text/event-stream")
 
-    if not _is_safe_select(sql):
-        async def reject_gen():
-            yield f"data: {json.dumps({'sql': sql, 'error': 'unsafe query rejected'})}\n\n"
-        return StreamingResponse(reject_gen(), media_type="text/event-stream")
-
-    try:
-        rows = _run_query(sql)
-    except Exception as e:
-        async def exec_err_gen():
-            yield f"data: {json.dumps({'sql': sql, 'error': str(e)})}\n\n"
-        return StreamingResponse(exec_err_gen(), media_type="text/event-stream")
-
-    answer_prompt = f"""Question: {body.question}
-
-SQL:
-{sql}
-
-Results:
-{json.dumps(rows[:20], indent=2)}
-
-Answer in 2-3 clear business-friendly sentences. Lead with the number or region/product name. Do not mention SQL."""
-
     async def token_stream():
-        preview_rows = rows[:10]
-        yield f"data: {json.dumps({'type': 'meta', 'sql': sql, 'row_count': len(rows), 'rows': preview_rows, 'session_id': session_id})}\n\n"
+        meta = {
+            "type": "meta",
+            "tool_used": agent_res["tool_used"],
+            "sql": agent_res["sql"],
+            "retried": agent_res["retried"],
+            "row_count": len(agent_res["rows"]),
+            "rows": agent_res["rows"][:10],
+            "chart": agent_res["chart"],
+            "session_id": session_id,
+        }
+        yield f"data: {json.dumps(meta, default=str)}\n\n"
+
+        if agent_res["direct_answer"]:
+            text_out = agent_res["direct_answer"]
+            yield f"data: {json.dumps({'type': 'token', 'text': text_out})}\n\n"
+            sentiment = await asyncio.to_thread(classify_sentiment, text_out, client, GROQ_MODEL)
+            _remember_turn(session_id, body.question, agent_res["sql"] or "", text_out)
+            yield f"data: {json.dumps({'type': 'done', 'sentiment': sentiment, 'tool_used': agent_res['tool_used'], 'retried': agent_res['retried']})}\n\n"
+            return
+
+        if agent_res["error"] and not agent_res["rows"]:
+            yield f"data: {json.dumps({'type': 'error', 'error': agent_res['error']})}\n\n"
+            return
+
+        synth_prompt = f"""Question: {body.question}
+Tool used: {agent_res['tool_used']}
+Results (first 20): {json.dumps(agent_res['rows'][:20], default=str, indent=2)}
+
+Write 2-3 crisp market-analyst sentences. Lead with the key coin, price, or percentage. Do not mention SQL or tool names."""
+
         answer_parts: list[str] = []
         try:
             stream = client.chat.completions.create(
                 model=GROQ_MODEL,
-                max_tokens=300,
-                messages=[{"role": "user", "content": answer_prompt}],
+                max_tokens=280,
+                messages=[{"role": "user", "content": synth_prompt}],
                 temperature=0.2,
                 stream=True,
             )
@@ -605,173 +1108,31 @@ Answer in 2-3 clear business-friendly sentences. Lead with the number or region/
                 if token:
                     answer_parts.append(token)
                     yield f"data: {json.dumps({'type': 'token', 'text': token})}\n\n"
-            _remember_turn(session_id, body.question, sql, "".join(answer_parts))
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            full_answer = "".join(answer_parts)
+            sentiment = await asyncio.to_thread(classify_sentiment, full_answer, client, GROQ_MODEL)
+            trace_label = agent_res["sql"] or (f"tool:{agent_res['tool_used']}" if agent_res["tool_used"] else "")
+            _remember_turn(session_id, body.question, trace_label, full_answer)
+            yield f"data: {json.dumps({'type': 'done', 'sentiment': sentiment, 'tool_used': agent_res['tool_used'], 'retried': agent_res['retried']})}\n\n"
         except Exception as e:
             yield f"data: {json.dumps({'type': 'error', 'error': str(e)})}\n\n"
 
     return StreamingResponse(token_stream(), media_type="text/event-stream")
 
 
-@app.get("/summary/weekly")
-@limiter.limit("20/minute")
-async def weekly_summary(request: Request, current_user: User = Depends(get_current_user)):
-    """AI-generated executive summary, cached for 1 hour."""
-    now = time.time()
-    if _weekly_summary_cache.get("ts") and now - _weekly_summary_cache["ts"] < _CACHE_TTL:
-        return _weekly_summary_cache["data"]
-
-    engine = get_engine()
-    metrics = {}
-
-    with engine.connect() as conn:
-        # The dataset is historical (Superstore, ends years ago), so "this week"
-        # is anchored to the latest order_date in the data rather than the real
-        # wall-clock date — otherwise every "last 7 days" query is always empty.
-        latest_date = conn.execute(text("SELECT MAX(order_date) FROM sales")).scalar()
-
-        # Last 7 days revenue
-        row = conn.execute(
-            text(
-                """
-                SELECT ROUND(SUM(sales)::numeric, 2) as revenue, COUNT(DISTINCT order_id) as orders
-                FROM sales
-                WHERE order_date >= :latest - INTERVAL '7 days'
-                """
-            ),
-            {"latest": latest_date},
-        ).mappings().first()
-        metrics["last_7_days_revenue"] = float(row["revenue"] or 0)
-        metrics["last_7_days_orders"] = row["orders"] or 0
-
-        # Previous 7 days for comparison
-        prev = conn.execute(
-            text(
-                """
-                SELECT ROUND(SUM(sales)::numeric, 2) as revenue
-                FROM sales
-                WHERE order_date >= :latest - INTERVAL '14 days'
-                  AND order_date < :latest - INTERVAL '7 days'
-                """
-            ),
-            {"latest": latest_date},
-        ).mappings().first()
-        prev_rev = float(prev["revenue"] or 1)
-        metrics["wow_growth_pct"] = round(
-            (metrics["last_7_days_revenue"] - prev_rev) / prev_rev * 100, 1
-        )
-
-        # Top region this week
-        top_region = conn.execute(
-            text(
-                """
-                SELECT region, ROUND(SUM(sales)::numeric, 2) as rev
-                FROM sales
-                WHERE order_date >= :latest - INTERVAL '7 days'
-                GROUP BY region ORDER BY rev DESC LIMIT 1
-                """
-            ),
-            {"latest": latest_date},
-        ).mappings().first()
-        metrics["top_region"] = (
-            {"region": top_region["region"], "rev": float(top_region["rev"])} if top_region else {}
-        )
-
-        # Top category this week
-        top_cat = conn.execute(
-            text(
-                """
-                SELECT category, ROUND(SUM(sales)::numeric, 2) as rev
-                FROM sales
-                WHERE order_date >= :latest - INTERVAL '7 days'
-                GROUP BY category ORDER BY rev DESC LIMIT 1
-                """
-            ),
-            {"latest": latest_date},
-        ).mappings().first()
-        metrics["top_category"] = (
-            {"category": top_cat["category"], "rev": float(top_cat["rev"])} if top_cat else {}
-        )
-
-    # Weekly anomalies
-    anomalies = get_weekly_anomalies()
-    metrics["anomaly_count"] = len(anomalies)
-
-    # Generate AI summary
-    client = _llm_client()
-    prompt = f"""You are a concise sales analyst. Write exactly 3 sentences as an executive summary of this week's sales data. Be specific with numbers.
-
-Data:
-{json.dumps(metrics, indent=2)}
-
-Rules:
-- Sentence 1: overall performance vs prior week
-- Sentence 2: top performing area (region/category)
-- Sentence 3: any notable anomaly or forward-looking insight
-- No bullet points, no headers, just 3 sentences."""
-
-    try:
-        resp = client.chat.completions.create(
-            model=GROQ_MODEL,
-            max_tokens=200,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.2,
-        )
-        summary_text = (resp.choices[0].message.content or "").strip()
-    except Exception as e:
-        summary_text = f"Summary generation failed: {e}"
-
-    result = {
-        "summary": summary_text,
-        "metrics": metrics,
-        "anomalies": anomalies,
-        "cached_at": now,
-    }
-    _weekly_summary_cache["ts"] = now
-    _weekly_summary_cache["data"] = result
-    return result
-
-
-# ── Forecasting endpoints ─────────────────────────────────────────────────────
-@app.get("/forecast/revenue")
-@limiter.limit("10/minute")
-async def revenue_forecast(
-    request: Request,
-    periods: int = 6,
-    current_user: User = Depends(get_current_user),
-):
-    """Prophet-based revenue forecast for next N months."""
-    if periods < 1 or periods > 24:
-        raise HTTPException(status_code=400, detail="periods must be 1–24")
-    return get_forecast(periods=periods)
-
-
-@app.get("/forecast/anomalies")
-@limiter.limit("20/minute")
-async def anomaly_detection(
-    request: Request,
-    z_threshold: float = 2.0,
-    current_user: User = Depends(get_current_user),
-):
-    """Z-score anomaly detection on monthly revenue."""
-    return get_anomalies(z_threshold=z_threshold)
-
-
-# ── Export ────────────────────────────────────────────────────────────────────
+# ── PDF Export ────────────────────────────────────────────────────────────────
 @app.get("/export/pdf")
 @limiter.limit("5/minute")
 async def export_pdf(request: Request, current_user: User = Depends(require_admin)):
-    """Generate and return a PDF report."""
-    summary_data = _weekly_summary_cache.get("data", {})
-    weekly_text = summary_data.get("summary", None)
+    cached_summary = state.cache_get("summary:market") or {}
+    summary_text = cached_summary.get("summary")
     try:
-        pdf_bytes = generate_pdf_report(weekly_summary=weekly_text)
+        pdf_bytes = generate_pdf_report(market_summary=summary_text)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"PDF generation failed: {e}")
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
-        headers={"Content-Disposition": 'attachment; filename="superstore_report.pdf"'},
+        headers={"Content-Disposition": 'attachment; filename="pulse_crypto_report.pdf"'},
     )
 
 
@@ -785,4 +1146,11 @@ async def health():
             conn.execute(text("SELECT 1"))
     except Exception:
         db_ok = False
-    return {"status": "ok", "db": db_ok}
+    return {
+        "status": "ok",
+        "version": "3.0.0",
+        "db": db_ok,
+        "readonly_role": is_dedicated_readonly_role_configured(),
+        "stream_mode": getattr(app.state, "stream_mode", "unknown"),
+        "state": state.status(),
+    }

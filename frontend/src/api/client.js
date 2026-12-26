@@ -1,6 +1,7 @@
 import axios from 'axios'
 
-const BASE_URL = 'http://localhost:8000'
+export const BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+export const WS_URL = BASE_URL.replace(/^http/, 'ws')
 
 const api = axios.create({ baseURL: BASE_URL })
 
@@ -11,14 +12,15 @@ api.interceptors.request.use((config) => {
   return config
 })
 
-// Redirect to login on 401
+// Clear session cleanly on 401 (no broken /login redirect without a router)
 api.interceptors.response.use(
   (res) => res,
   (err) => {
     if (err.response?.status === 401) {
       localStorage.removeItem('auth_token')
       localStorage.removeItem('auth_role')
-      window.location.href = '/login'
+      localStorage.removeItem('auth_user')
+      window.dispatchEvent(new Event('pulse:unauthorized'))
     }
     return Promise.reject(err)
   }
@@ -33,32 +35,45 @@ export const login = async (username, password) => {
   return res.data
 }
 
-// ── Metrics ───────────────────────────────────────────────────────────────────
-export const fetchMonthlyRevenue  = () => api.get('/metrics/monthly-revenue').then(r => r.data)
-export const fetchRegionBreakdown = () => api.get('/metrics/region-breakdown').then(r => r.data)
-export const fetchTopProducts     = () => api.get('/metrics/top-products').then(r => r.data)
-export const fetchMomGrowth       = () => api.get('/metrics/mom-growth').then(r => r.data)
-export const fetchCategoryBreakdown = () => api.get('/metrics/category-breakdown').then(r => r.data)
-export const fetchSegmentBreakdown  = () => api.get('/metrics/segment-breakdown').then(r => r.data)
+// ── Market Analytics ──────────────────────────────────────────────────────────
+export const fetchAssets = () => api.get('/market/assets').then((r) => r.data)
+export const fetchLiveMarket = () => api.get('/market/live').then((r) => r.data)
+export const fetchCandles = (symbol = 'BTC-USD', timeframe = '1h', exchange = 'coinbase', limit = 160) =>
+  api
+    .get('/market/candles', { params: { symbol, timeframe, exchange, limit } })
+    .then((r) => r.data)
+export const fetchSpreads = () => api.get('/market/spreads').then((r) => r.data)
+export const fetchSectors = () => api.get('/market/sectors').then((r) => r.data)
+export const fetchMovers = (limit = 8) =>
+  api.get('/market/movers', { params: { limit } }).then((r) => r.data)
+export const fetchScatter = (days = 30) =>
+  api.get('/market/scatter', { params: { days } }).then((r) => r.data)
+export const fetchCorrelations = (days = 30) =>
+  api.get('/market/correlations', { params: { days } }).then((r) => r.data)
+export const fetchAnomalies = (params = {}) =>
+  api.get('/market/anomalies', { params }).then((r) => r.data)
+export const fetchStreamHealth = () => api.get('/market/health').then((r) => r.data)
 
-// ── AI ────────────────────────────────────────────────────────────────────────
-export const fetchWeeklySummary = () => api.get('/summary/weekly').then(r => r.data)
+// ── Forecasting (Prophet) ─────────────────────────────────────────────────────
+export const fetchAvailableForecasts = () =>
+  api.get('/forecast/summary/available').then((r) => r.data)
+export const fetchForecast = (symbol = 'BTC-USD', timeframe = '1d') =>
+  api.get(`/forecast/${encodeURIComponent(symbol)}`, { params: { timeframe } }).then((r) => r.data)
+export const triggerForecast = (symbol, timeframe = '1d', periods = 14) =>
+  api
+    .post(`/forecast/${encodeURIComponent(symbol)}/run`, null, { params: { timeframe, periods } })
+    .then((r) => r.data)
 
-export const postQuery = (question, sessionId) =>
-  api.post('/query', { question, session_id: sessionId }).then(r => r.data)
+// ── AI Summary & Chat ─────────────────────────────────────────────────────────
+export const fetchMarketSummary = () => api.get('/summary/market').then((r) => r.data)
 
-export const fetchChatHistory = () =>
-  api.get('/chat/history').then(r => r.data)
-
+export const fetchChatHistory = () => api.get('/chat/history').then((r) => r.data)
 export const syncChatHistory = (messages, sessionId) =>
-  api.post('/chat/history', { messages, session_id: sessionId }).then(r => r.data)
+  api.post('/chat/history', { messages, session_id: sessionId }).then((r) => r.data)
 
-// Streaming query — returns an EventSource-like reader
 export const streamQuery = (question, sessionId, onToken, onMeta, onDone, onError) => {
   const token = localStorage.getItem('auth_token')
-  const url = `${BASE_URL}/query/stream`
-
-  fetch(url, {
+  fetch(`${BASE_URL}/query/stream`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -77,7 +92,7 @@ export const streamQuery = (question, sessionId, onToken, onMeta, onDone, onErro
         if (done) break
         buffer += decoder.decode(value, { stream: true })
         const lines = buffer.split('\n')
-        buffer = lines.pop() // keep incomplete line
+        buffer = lines.pop()
 
         for (const line of lines) {
           if (!line.startsWith('data: ')) continue
@@ -85,7 +100,7 @@ export const streamQuery = (question, sessionId, onToken, onMeta, onDone, onErro
             const payload = JSON.parse(line.slice(6))
             if (payload.type === 'meta') onMeta(payload)
             else if (payload.type === 'token') onToken(payload.text)
-            else if (payload.type === 'done') onDone()
+            else if (payload.type === 'done') onDone(payload)
             else if (payload.type === 'error') onError(payload.error)
             else if (payload.error) onError(payload.error)
           } catch {}
@@ -94,12 +109,6 @@ export const streamQuery = (question, sessionId, onToken, onMeta, onDone, onErro
     })
     .catch(onError)
 }
-
-// ── Forecasting ───────────────────────────────────────────────────────────────
-export const fetchForecast  = (periods = 6) =>
-  api.get(`/forecast/revenue?periods=${periods}`).then(r => r.data)
-export const fetchAnomalies = (zThreshold = 2.0) =>
-  api.get(`/forecast/anomalies?z_threshold=${zThreshold}`).then(r => r.data)
 
 // ── Export ────────────────────────────────────────────────────────────────────
 export const downloadPDF = async () => {
@@ -112,7 +121,7 @@ export const downloadPDF = async () => {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  a.download = 'superstore_report.pdf'
+  a.download = 'pulse_crypto_report.pdf'
   a.click()
   URL.revokeObjectURL(url)
 }

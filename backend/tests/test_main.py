@@ -1,21 +1,20 @@
 """
-tests/test_main.py — pytest tests for FastAPI backend.
+tests/test_main.py — pytest suite for Pulse v3 Crypto Market Intelligence API.
 Run: pytest tests/ -v
-Requires DATABASE_URL (Neon/Supabase Postgres) to be set in backend/.env and
-`python setup_db.py` to have been run at least once (creates + seeds tables).
 """
 
-import pytest
-from httpx import AsyncClient, ASGITransport
-
-# We set a dummy key in case tests hit AI endpoints that create the Groq client
 import os
+import pytest
+from httpx import ASGITransport, AsyncClient
+
 os.environ.setdefault("GROQ_API_KEY", "test-key-placeholder")
+os.environ["ENABLE_LIVE_STREAM"] = "false"
+os.environ["ENABLE_FORECAST_WORKER"] = "false"
 
 from main import app  # noqa: E402
+from sql_guard import validate_readonly_sql  # noqa: E402
 
 
-# ── Fixtures ──────────────────────────────────────────────────────────────────
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
@@ -35,11 +34,10 @@ async def auth_headers(client):
         headers={"Content-Type": "application/x-www-form-urlencoded"},
     )
     assert resp.status_code == 200, f"Login failed: {resp.text}"
-    token = resp.json()["access_token"]
-    return {"Authorization": f"Bearer {token}"}
+    return {"Authorization": f"Bearer {resp.json()['access_token']}"}
 
 
-# ── Auth tests ────────────────────────────────────────────────────────────────
+# ── Auth ──────────────────────────────────────────────────────────────────────
 @pytest.mark.anyio
 async def test_login_success(client):
     resp = await client.post(
@@ -50,7 +48,6 @@ async def test_login_success(client):
     assert resp.status_code == 200
     body = resp.json()
     assert "access_token" in body
-    assert body["token_type"] == "bearer"
     assert body["role"] == "admin"
 
 
@@ -58,113 +55,167 @@ async def test_login_success(client):
 async def test_login_wrong_password(client):
     resp = await client.post(
         "/auth/token",
-        data={"username": "admin", "password": "wrongpassword"},
+        data={"username": "admin", "password": "wrong"},
         headers={"Content-Type": "application/x-www-form-urlencoded"},
     )
     assert resp.status_code == 401
-
-
-@pytest.mark.anyio
-async def test_login_unknown_user(client):
-    resp = await client.post(
-        "/auth/token",
-        data={"username": "nobody", "password": "password123"},
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-    )
-    assert resp.status_code == 401
-
-
-@pytest.mark.anyio
-async def test_me_endpoint(client, auth_headers):
-    resp = await client.get("/auth/me", headers=auth_headers)
-    assert resp.status_code == 200
-    assert resp.json()["username"] == "admin"
 
 
 @pytest.mark.anyio
 async def test_protected_endpoint_no_token(client):
-    resp = await client.get("/metrics/monthly-revenue")
+    resp = await client.get("/market/assets")
     assert resp.status_code == 401
 
 
-# ── Metrics tests ─────────────────────────────────────────────────────────────
+# ── Market endpoints ──────────────────────────────────────────────────────────
 @pytest.mark.anyio
-async def test_monthly_revenue(client, auth_headers):
-    resp = await client.get("/metrics/monthly-revenue", headers=auth_headers)
+async def test_market_assets(client, auth_headers):
+    resp = await client.get("/market/assets", headers=auth_headers)
     assert resp.status_code == 200
     data = resp.json()
-    assert isinstance(data, list)
-    if data:
-        assert "month" in data[0]
-        assert "revenue" in data[0]
-        assert data[0]["revenue"] >= 0
+    assert len(data) == 30
+    assert {a["category"] for a in data} >= {"Layer 1", "DeFi", "Meme", "AI & DePIN"}
 
 
 @pytest.mark.anyio
-async def test_region_breakdown(client, auth_headers):
-    resp = await client.get("/metrics/region-breakdown", headers=auth_headers)
+async def test_market_candles(client, auth_headers):
+    resp = await client.get("/market/candles?symbol=BTC-USD&timeframe=1h&limit=24", headers=auth_headers)
     assert resp.status_code == 200
     data = resp.json()
-    assert isinstance(data, list)
-    regions = [r["region"] for r in data]
-    # Superstore has 4 known regions
-    for region in regions:
-        assert isinstance(region, str)
-        assert len(region) > 0
+    assert len(data) == 24
+    assert {"open", "high", "low", "close", "quote_volume"} <= set(data[0].keys())
 
 
 @pytest.mark.anyio
-async def test_top_products(client, auth_headers):
-    resp = await client.get("/metrics/top-products", headers=auth_headers)
+async def test_market_spreads(client, auth_headers):
+    resp = await client.get("/market/spreads", headers=auth_headers)
     assert resp.status_code == 200
     data = resp.json()
-    assert isinstance(data, list)
-    assert len(data) <= 10
-    if data:
-        assert "product_name" in data[0]
-        assert "total_sales" in data[0]
+    assert len(data) >= 25
+    assert "diff_pct" in data[0]
 
 
 @pytest.mark.anyio
-async def test_mom_growth(client, auth_headers):
-    resp = await client.get("/metrics/mom-growth", headers=auth_headers)
+async def test_market_sectors(client, auth_headers):
+    resp = await client.get("/market/sectors", headers=auth_headers)
     assert resp.status_code == 200
     data = resp.json()
-    assert isinstance(data, list)
-    if len(data) > 1:
-        # Second row should have a growth value
-        assert "mom_growth_pct" in data[1]
+    assert len(data) == 8
+    assert "volume_share_pct" in data[0]
 
 
-# ── SQL safety tests ──────────────────────────────────────────────────────────
-from main import _is_safe_select  # noqa: E402
+@pytest.mark.anyio
+async def test_market_movers(client, auth_headers):
+    resp = await client.get("/market/movers?limit=5", headers=auth_headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(body["gainers"]) == 5
+    assert len(body["losers"]) == 5
+    assert len(body["by_volume"]) == 5
 
 
-def test_safe_select():
-    assert _is_safe_select("SELECT * FROM sales LIMIT 10") is True
-    assert _is_safe_select("select sum(sales) from sales") is True
-    assert _is_safe_select("  SELECT id FROM sales  ") is True
+@pytest.mark.anyio
+async def test_market_scatter(client, auth_headers):
+    resp = await client.get("/market/scatter?days=30", headers=auth_headers)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data) >= 20
+    assert {"volatility_pct", "avg_daily_volume", "return_pct"} <= set(data[0].keys())
 
 
-def test_unsafe_statements():
-    assert _is_safe_select("DROP TABLE sales") is False
-    assert _is_safe_select("INSERT INTO sales VALUES (1)") is False
-    assert _is_safe_select("UPDATE sales SET sales=0") is False
-    assert _is_safe_select("DELETE FROM sales") is False
-    assert _is_safe_select("ALTER TABLE sales ADD COLUMN foo TEXT") is False
-    assert _is_safe_select("SELECT 1; DROP TABLE sales") is False
-    assert _is_safe_select("PRAGMA table_info(sales)") is False
+@pytest.mark.anyio
+async def test_market_correlations(client, auth_headers):
+    resp = await client.get("/market/correlations?days=30", headers=auth_headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(body["symbols"]) >= 5
+    assert len(body["matrix"]) == len(body["symbols"])
 
 
-def test_comment_stripping():
-    # SQL with comment before DROP should still be caught
-    assert _is_safe_select("SELECT 1 -- DROP TABLE sales") is True  # comment safely stripped
-    assert _is_safe_select("DROP TABLE -- comment\n sales") is False
+@pytest.mark.anyio
+async def test_market_anomalies(client, auth_headers):
+    resp = await client.get("/market/anomalies?limit=10", headers=auth_headers)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data) > 0
+    assert "z_score" in data[0]
 
 
-# ── Health test ───────────────────────────────────────────────────────────────
+@pytest.mark.anyio
+async def test_forecast_btc(client, auth_headers):
+    resp = await client.get("/forecast/BTC-USD?timeframe=1d", headers=auth_headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["symbol"] == "BTC-USD"
+    assert isinstance(body["data"], list)
+
+
+# ── sqlglot AST safety guard ──────────────────────────────────────────────────
+def test_sql_guard_allows_valid_analytics_selects():
+    assert validate_readonly_sql("SELECT symbol, close FROM candles_1h LIMIT 10")[0] is True
+    assert validate_readonly_sql(
+        """
+        WITH recent AS (
+            SELECT symbol, close FROM candles_1d WHERE exchange = 'coinbase'
+        )
+        SELECT r.symbol, a.category, r.close
+        FROM recent r JOIN assets a ON a.symbol = r.symbol
+        LIMIT 20
+        """
+    )[0] is True
+
+
+def test_sql_guard_blocks_private_tables_and_writes():
+    assert validate_readonly_sql("SELECT * FROM users")[0] is False
+    assert validate_readonly_sql("SELECT * FROM chat_turns")[0] is False
+    assert validate_readonly_sql("SELECT * FROM user_chat_state")[0] is False
+    assert validate_readonly_sql("SELECT * FROM pg_catalog.pg_roles")[0] is False
+    assert validate_readonly_sql("DROP TABLE candles_1h")[0] is False
+    assert validate_readonly_sql("DELETE FROM anomalies")[0] is False
+    assert validate_readonly_sql("SELECT 1 FROM assets; DROP TABLE assets")[0] is False
+    assert validate_readonly_sql("SELECT * INTO hacked FROM assets")[0] is False
+    assert validate_readonly_sql("SELECT * FROM sales")[0] is False
+
+
+# ── Chat agent helpers ────────────────────────────────────────────────────────
+from chat_agent import _dispatch_tool, infer_chart_spec  # noqa: E402
+
+
+def test_infer_chart_spec_forecast():
+    rows = [
+        {"label": "Dec 25", "actual": 48500.0, "forecast": 48400.0},
+        {"label": "Dec 26", "actual": 48750.0, "forecast": 48600.0},
+    ]
+    spec = infer_chart_spec(rows, "get_forecast")
+    assert spec is not None
+    assert spec["type"] == "line"
+    assert spec["x_key"] == "label"
+    assert len(spec["series"]) == 2
+
+
+def test_infer_chart_spec_bar_sql():
+    rows = [
+        {"category": "Layer 1", "total_volume": 1200000.0},
+        {"category": "DeFi", "total_volume": 450000.0},
+    ]
+    spec = infer_chart_spec(rows, "run_analytics_sql")
+    assert spec is not None
+    assert spec["type"] == "bar"
+    assert spec["x_key"] == "category"
+
+
+def test_dispatch_sql_blocks_users_table():
+    rows, sql, err = _dispatch_tool("run_analytics_sql", {"sql": "SELECT * FROM users"})
+    assert rows == []
+    assert err is not None and "not allowed" in err.lower()
+
+
+# ── Health ────────────────────────────────────────────────────────────────────
 @pytest.mark.anyio
 async def test_health(client):
     resp = await client.get("/health")
     assert resp.status_code == 200
-    assert resp.json()["status"] == "ok"
+    body = resp.json()
+    assert body["status"] == "ok"
+    assert body["db"] is True
+    assert body["readonly_role"] is True

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useAuth } from '../../context/AuthContext'
-import { BarChart3, Lock } from 'lucide-react'
+import { Activity, Lock } from 'lucide-react'
 
 export default function LoginPage() {
   const { login } = useAuth()
@@ -23,16 +23,15 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-slate-950">
+    <div className="min-h-screen flex items-center justify-center bg-slate-950 px-4">
       <div className="w-full max-w-sm">
-        {/* Logo */}
         <div className="flex items-center justify-center gap-3 mb-8">
           <div className="p-2.5 bg-blue-600 rounded-xl">
-            <BarChart3 className="w-6 h-6 text-white" />
+            <Activity className="w-6 h-6 text-white" />
           </div>
           <div>
-            <p className="text-lg font-bold text-white leading-tight">Sales Intelligence</p>
-            <p className="text-xs text-slate-400">AI-Powered Dashboard</p>
+            <p className="text-lg font-bold text-white leading-tight">Pulse</p>
+            <p className="text-xs text-slate-400">Live Crypto Market Intelligence</p>
           </div>
         </div>
 

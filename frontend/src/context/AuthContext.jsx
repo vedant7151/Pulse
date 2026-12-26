@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useCallback } from 'react'
+import { createContext, useContext, useState, useCallback, useEffect } from 'react'
 import { login as apiLogin } from '../api/client'
 
 const AuthContext = createContext(null)
@@ -26,6 +26,12 @@ export function AuthProvider({ children }) {
     setRole(null)
     setUser(null)
   }, [])
+
+  useEffect(() => {
+    const onUnauthorized = () => logout()
+    window.addEventListener('pulse:unauthorized', onUnauthorized)
+    return () => window.removeEventListener('pulse:unauthorized', onUnauthorized)
+  }, [logout])
 
   return (
     <AuthContext.Provider value={{ token, role, user, login, logout, isAuthenticated: !!token }}>

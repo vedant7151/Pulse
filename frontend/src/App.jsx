@@ -6,31 +6,34 @@ import Dashboard from './components/Dashboard/Dashboard'
 import WeeklySummary from './components/Summary/WeeklySummary'
 import ChatPanel from './components/ChatPanel/ChatPanel'
 import {
-  BarChart3, MessageSquare, LayoutDashboard, LogOut, User, Menu, X,
+  Activity, MessageSquare, LayoutDashboard, LogOut, User, Menu, X,
 } from 'lucide-react'
 
 const NAV = [
-  { id: 'dashboard', label: 'Dashboard',  Icon: LayoutDashboard },
-  { id: 'chat',      label: 'Ask the Data', Icon: MessageSquare },
+  { id: 'dashboard', label: 'Market Dashboard', Icon: LayoutDashboard },
+  { id: 'chat',      label: 'Ask the Data',     Icon: MessageSquare },
 ]
 
 function Layout() {
   const { user, role, logout } = useAuth()
-  const [active, setActive]   = useState('dashboard')
+  const [active, setActive]     = useState('dashboard')
   const [menuOpen, setMenuOpen] = useState(false)
   const nav = role === 'admin' ? NAV : NAV.filter((n) => n.id !== 'chat')
 
   return (
-    <div className="min-h-screen flex flex-col">
+    <div className="min-h-screen flex flex-col bg-slate-950">
       {/* Top nav */}
-      <header className="bg-slate-900 border-b border-slate-800 sticky top-0 z-40">
-        <div className="max-w-7xl mx-auto px-4 h-14 flex items-center justify-between">
+      <header className="bg-slate-900/95 backdrop-blur border-b border-slate-800 sticky top-0 z-40">
+        <div className="max-w-[1440px] mx-auto px-4 h-14 flex items-center justify-between">
           {/* Logo */}
           <div className="flex items-center gap-3">
             <div className="p-1.5 bg-blue-600 rounded-lg">
-              <BarChart3 className="w-5 h-5 text-white" />
+              <Activity className="w-5 h-5 text-white" />
             </div>
-            <span className="font-bold text-white hidden sm:block">Sales Intelligence</span>
+            <div className="hidden sm:flex items-baseline gap-2">
+              <span className="font-bold text-white tracking-tight">Pulse</span>
+              <span className="text-xs text-slate-400">Crypto Market Intelligence</span>
+            </div>
           </div>
 
           {/* Desktop nav */}
@@ -67,14 +70,13 @@ function Layout() {
             <button onClick={logout} className="text-slate-500 hover:text-slate-200 transition-colors" title="Logout">
               <LogOut className="w-4 h-4" />
             </button>
-            {/* Mobile menu button */}
             <button onClick={() => setMenuOpen((o) => !o)} className="sm:hidden text-slate-400 hover:text-white">
               {menuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             </button>
           </div>
         </div>
 
-        {/* Mobile nav dropdown */}
+        {/* Mobile nav */}
         {menuOpen && (
           <div className="sm:hidden border-t border-slate-800 px-4 py-3 space-y-1">
             {nav.map(({ id, label, Icon }) => (
@@ -94,8 +96,7 @@ function Layout() {
       </header>
 
       {/* Main content */}
-      <main className="flex-1 max-w-7xl mx-auto w-full px-4 py-6">
-        {/* Weekly summary always visible */}
+      <main className="flex-1 max-w-[1440px] mx-auto w-full px-4 py-5">
         <div className="mb-5">
           <WeeklySummary />
         </div>
