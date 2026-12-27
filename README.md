@@ -46,6 +46,45 @@ Streams **30 USD crypto pairs across 8 sectors** with zero exchange API keys req
 
 </details>
 
+<details>
+<summary><b>AWS Cloud Deployment Screenshots (EC2 · ECR · CloudWatch · SSM — click to expand)</b></summary>
+
+<br />
+
+*Deployed on Amazon EC2 (`t3.medium`, `ap-south-1`) with private Amazon ECR images, encrypted SSM Parameter Store `SecureString` secrets, least-privilege IAM instance profile (`IMDSv2: Required`, no SSH port 22), and live CloudWatch Logs (`/pulse/docker`). All temporary AWS resources were terminated immediately after verification.*
+
+#### EC2 Instance Details (`t3.medium`, IMDSv2 Required, IAM Role)
+![AWS EC2 Instance Details](docs/aws%20screenshots/05-aws-ec2-instance-details.png)
+
+#### Amazon ECR Private Repositories
+![AWS ECR Repositories](docs/aws%20screenshots/06-aws-ecr-repositories.png)
+
+#### Amazon ECR `pulse-backend` Image Tag & Digest
+![AWS ECR Backend Image](docs/aws%20screenshots/07-aws-ecr-backend-image.png)
+
+#### CloudWatch Log Group (`/pulse/docker` — `backend`, `consumer`, `producer`)
+![AWS CloudWatch Log Streams](docs/aws%20screenshots/08-aws-cloudwatch-log-streams.png)
+
+#### CloudWatch Live `consumer` Logs (10,092 ticks ingested → Neon)
+![AWS CloudWatch Live Consumer Logs](docs/aws%20screenshots/09-aws-cloudwatch-consumer-logs.png)
+
+#### SSM Parameter Store (5 encrypted `SecureString` secrets)
+![AWS SSM Parameter Store](docs/aws%20screenshots/10-aws-ssm-parameters.png)
+
+#### Live Pulse Dashboard Running on EC2
+![Pulse Live Dashboard on EC2](docs/aws%20screenshots/01-ec2-dashboard-live.png)
+
+#### `BTC-USD` Price & Prophet Forecast on EC2
+![BTC-USD Price and Prophet Forecast on EC2](docs/aws%20screenshots/02-ec2-price-and-forecast.png)
+
+#### Redpanda Console — Live Kafka Topics
+![Redpanda Topics on EC2](docs/aws%20screenshots/03-redpanda-topics.png)
+
+#### Redpanda Console — Live Streaming Tick Messages
+![Redpanda Live Messages on EC2](docs/aws%20screenshots/04-redpanda-live-messages.png)
+
+</details>
+
 ---
 
 ## Architecture
@@ -190,7 +229,9 @@ Covers JWT auth, all `/market/*` endpoints, Prophet forecasts, `sqlglot` AST saf
 Pulse/
 ├── vercel.json                  # Vercel Services config (frontend SPA + backend FastAPI)
 ├── docker-compose.yml           # Full 7-service stack (Redpanda, Console, Producer, Consumer, API, UI)
-├── docs/screenshots/            # Live demo screenshots (collapsible in README)
+├── docs/
+│   ├── screenshots/             # Live Vercel demo screenshots (collapsible in README)
+│   └── aws screenshots/         # AWS EC2/ECR/CloudWatch/SSM screenshots (collapsible in README)
 ├── .github/workflows/
 │   └── docker-publish.yml       # Auto-builds & pushes images to GHCR
 ├── backend/
