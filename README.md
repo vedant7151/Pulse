@@ -1,8 +1,50 @@
 # Pulse — Live Crypto Market Intelligence Platform
 
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-pulse--orcin--mu.vercel.app-2563eb?style=for-the-badge&logo=vercel&logoColor=white)](https://pulse-orcin-mu.vercel.app)
+
 An end-to-end real-time market intelligence platform powered by **FastAPI**, **React/Vite**, **Coinbase Exchange & Kraken v2 public WebSockets**, **Neon PostgreSQL**, **Upstash Redis**, **Facebook Prophet**, and the **Groq API** (`openai/gpt-oss-120b`).
 
 Streams **30 USD crypto pairs across 8 sectors** with zero exchange API keys required, rolls up ticks into `1m` / `1h` / `1d` candles, detects Z-score anomalies in real time, runs background Prophet forecasts with backtest accuracy (`MAPE %`), and provides a tool-calling AI assistant with SQL self-correction and inline charts.
+
+---
+
+## Live Demo
+
+- **URL:** [https://pulse-orcin-mu.vercel.app](https://pulse-orcin-mu.vercel.app)
+- **Demo accounts:**
+  - `admin` / `password123` *(full access: Ask the Data, Run Forecast, Export PDF)*
+  - `viewer` / `viewer123` *(read-only dashboard)*
+
+<details>
+<summary><b>📸 Screenshots & Live Demo Gallery (click to expand)</b></summary>
+
+<br />
+
+#### Live Market AI Summary & Ticker Strip
+![Live Market AI Summary and Ticker Strip](docs/screenshots/02-dashboard-overview.png)
+
+#### Price & USD Volume + Prophet Forecast vs. Actual (MAPE 4.76%)
+![BTC-USD Price, Volume, and Prophet Forecast](docs/screenshots/03-price-and-forecast.png)
+
+#### Sector Dominance & Coinbase vs. Kraken Spreads
+![Sector Dominance Donut and Exchange Spreads](docs/screenshots/04-sectors-and-spreads.png)
+
+#### Volatility vs. Return Scatter & Market Movers
+![30d Volatility vs Return Scatter and Market Movers](docs/screenshots/05-scatter-and-movers.png)
+
+#### 30-Day Correlation Heatmap & Z-Score Anomalies
+![Correlation Heatmap and Anomaly Alerts](docs/screenshots/06-heatmap-and-anomalies.png)
+
+#### Ask the Data — Tool-Calling AI Assistant (Inline Chart)
+![Ask the Data Inline Bar Chart](docs/screenshots/07-ai-chat-chart.png)
+
+#### Ask the Data — Results Table, Sentiment & SQL Inspector
+![Ask the Data Results Table and Sentiment](docs/screenshots/08-ai-chat-table.png)
+
+#### Login Page
+![Pulse Login Page](docs/screenshots/01-login.png)
+
+</details>
 
 ---
 
@@ -146,7 +188,9 @@ Covers JWT auth, all `/market/*` endpoints, Prophet forecasts, `sqlglot` AST saf
 ## Project Structure
 ```text
 Pulse/
+├── vercel.json                  # Vercel Services config (frontend SPA + backend FastAPI)
 ├── docker-compose.yml           # Full 7-service stack (Redpanda, Console, Producer, Consumer, API, UI)
+├── docs/screenshots/            # Live demo screenshots (collapsible in README)
 ├── .github/workflows/
 │   └── docker-publish.yml       # Auto-builds & pushes images to GHCR
 ├── backend/
