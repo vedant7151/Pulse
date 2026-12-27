@@ -278,6 +278,26 @@ async def _forecast_worker_loop(stop_event: asyncio.Event) -> None:
             pass
 
 
+async def _kafka_tick_relay_loop(stop_event: asyncio.Event) -> None:
+    """
+    When running decoupled under Docker Compose (ENABLE_LIVE_STREAM=false, EVENT_BUS=kafka),
+    relay live raw ticks from Redpanda straight to browser /ws/live subscribers without
+    spending Upstash Redis Pub/Sub quota.
+    """
+    bus = get_event_bus()
+    try:
+        async for topic, payload in bus.subscribe([TOPIC_TICKS_RAW], group_id="pulse-api-relay"):
+            if stop_event.is_set():
+                break
+            if topic == TOPIC_TICKS_RAW:
+                state.set_snapshot(payload["exchange"], payload["symbol"], payload)
+                await state.publish_event({"type": "tick", "data": payload})
+    except asyncio.CancelledError:
+        pass
+    except Exception as exc:
+        logger.warning("Kafka tick relay stopped: %s", exc)
+
+
 # ── FastAPI app & lifespan ────────────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -301,6 +321,7 @@ async def lifespan(app: FastAPI):
     consumer = None
 
     enable_stream = os.getenv("ENABLE_LIVE_STREAM", "true").lower() in ("1", "true", "yes")
+    event_bus_mode = os.getenv("EVENT_BUS", "direct").strip().lower()
     if enable_stream:
         bus = get_event_bus()
         await bus.start()
@@ -308,12 +329,17 @@ async def lifespan(app: FastAPI):
         consumer = MarketConsumer(bus, flush_interval_sec=10.0, on_event=_on_ingestion_event)
         tasks.append(asyncio.create_task(producer.run(), name="ws-producer"))
         tasks.append(asyncio.create_task(consumer.run(), name="ws-consumer"))
+        app.state.stream_mode = bus.mode
+    elif event_bus_mode == "kafka":
+        tasks.append(asyncio.create_task(_kafka_tick_relay_loop(stop_event), name="kafka-tick-relay"))
+        app.state.stream_mode = "kafka-relay"
+    else:
+        app.state.stream_mode = "disabled"
 
     enable_forecasts = os.getenv("ENABLE_FORECAST_WORKER", "true").lower() in ("1", "true", "yes")
     if enable_forecasts:
         tasks.append(asyncio.create_task(_forecast_worker_loop(stop_event), name="prophet-worker"))
 
-    app.state.stream_mode = bus.mode if bus else "disabled"
     try:
         yield
     finally:

@@ -1,14 +1,17 @@
 """
-runner.py — Standalone CLI runner for the live Coinbase + Kraken ingestion pipeline.
+runner.py — CLI runner for Pulse live market ingestion.
 
-Runs in `EVENT_BUS=direct` mode by default (no Docker/Kafka needed yet).
-Later, set `EVENT_BUS=kafka` and `KAFKA_BOOTSTRAP_SERVERS=localhost:9092` to route
-the exact same producer & consumer through Redpanda / Kafka!
+Supports three roles:
+  - `both`     (default): Producer + Consumer in one process (`EVENT_BUS=direct` or `kafka`)
+  - `producer`          : Coinbase + Kraken WS -> Kafka/Redpanda (`market.ticks.raw`)
+  - `consumer`          : Kafka/Redpanda -> Neon rollups + Upstash Redis snapshots/Pub-Sub
+                          + anomaly alerts (`market.alerts.anomalies`)
 
 Usage:
-    cd backend
-    python -m ingestion.runner              # run continuously (Ctrl+C to stop)
-    python -m ingestion.runner --duration 25  # smoke-test for 25s, flush, and exit
+    python -m ingestion.runner --role both
+    python -m ingestion.runner --role producer
+    python -m ingestion.runner --role consumer
+    python -m ingestion.runner --duration 25
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ import argparse
 import asyncio
 import logging
 import os
+from typing import Any
 
 from dotenv import load_dotenv
 
@@ -24,47 +28,91 @@ load_dotenv()
 
 from ingestion.consumer import MarketConsumer  # noqa: E402
 from ingestion.event_bus import get_event_bus  # noqa: E402
+from ingestion.models import (  # noqa: E402
+    TOPIC_ALERTS_ANOMALIES,
+    TOPIC_CANDLES_1M,
+    TOPIC_TICKS_RAW,
+)
 from ingestion.producer import MarketProducer  # noqa: E402
+from state import state  # noqa: E402
 
 
-async def run_pipeline(duration: float | None = None, flush_interval: float = 10.0) -> None:
+async def _on_consumer_event(topic: str, payload: dict[str, Any]) -> None:
+    """
+    Sync consumer output to Redis (when REDIS_URL is configured):
+      - Raw ticks update `pulse:snapshots` (throttled per pair by RedisStateStore)
+      - Closed 1m candles & anomalies publish to Redis Pub/Sub `pulse:events`
+    """
+    if topic == TOPIC_TICKS_RAW:
+        state.set_snapshot(payload["exchange"], payload["symbol"], payload)
+    elif topic == TOPIC_CANDLES_1M:
+        await state.publish_event({"type": "candle_1m", "data": payload})
+    elif topic == TOPIC_ALERTS_ANOMALIES:
+        await state.publish_event({"type": "anomaly", "data": payload})
+
+
+async def run_pipeline(
+    role: str = "both",
+    duration: float | None = None,
+    flush_interval: float = 10.0,
+) -> None:
     bus = get_event_bus()
-    producer = MarketProducer(bus)
-    consumer = MarketConsumer(bus, flush_interval_sec=flush_interval)
+    producer = MarketProducer(bus) if role in ("both", "producer") else None
+    consumer = (
+        MarketConsumer(bus, flush_interval_sec=flush_interval, on_event=_on_consumer_event)
+        if role in ("both", "consumer")
+        else None
+    )
 
     await bus.start()
-    producer_task = asyncio.create_task(producer.run(), name="market-producer")
-    consumer_task = asyncio.create_task(consumer.run(), name="market-consumer")
+    if consumer is not None:
+        await state.start_pubsub()
+
+    tasks: list[asyncio.Task] = []
+    if producer is not None:
+        tasks.append(asyncio.create_task(producer.run(), name="market-producer"))
+    if consumer is not None:
+        tasks.append(asyncio.create_task(consumer.run(), name="market-consumer"))
 
     try:
         if duration is not None:
-            logging.info("Running live pipeline for %.0fs (bus=%s)...", duration, bus.mode)
+            logging.info("Running role=%s for %.0fs (bus=%s, state=%s)...", role, duration, bus.mode, state.mode)
             await asyncio.sleep(duration)
         else:
-            logging.info("Running live pipeline continuously (bus=%s). Press Ctrl+C to stop.", bus.mode)
-            await asyncio.gather(producer_task, consumer_task)
+            logging.info("Running role=%s continuously (bus=%s, state=%s).", role, bus.mode, state.mode)
+            await asyncio.gather(*tasks)
     finally:
-        logging.info("Shutting down pipeline cleanly...")
-        producer.stop()
-        consumer.stop()
+        logging.info("Shutting down role=%s cleanly...", role)
+        if producer is not None:
+            producer.stop()
+        if consumer is not None:
+            consumer.stop()
         await bus.stop()
-        producer_task.cancel()
-        consumer_task.cancel()
-        await asyncio.gather(producer_task, consumer_task, return_exceptions=True)
-        # Final flush so no buffered ticks are lost on exit
-        try:
-            await consumer.flush_once()
-        except Exception as exc:
-            logging.warning("Final flush failed: %s", exc)
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if consumer is not None:
+            try:
+                await consumer.flush_once()
+            except Exception as exc:
+                logging.warning("Final flush failed: %s", exc)
+            await state.stop_pubsub()
         logging.info(
-            "Pipeline stopped. producer=%s consumer=%s",
-            producer.counts,
-            consumer.stats,
+            "Stopped role=%s. producer=%s consumer=%s",
+            role,
+            producer.counts if producer else None,
+            consumer.stats if consumer else None,
         )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Pulse live crypto ingestion runner")
+    parser.add_argument(
+        "--role",
+        choices=("both", "producer", "consumer"),
+        default=os.getenv("INGESTION_ROLE", "both"),
+        help="Pipeline component to run (default: both)",
+    )
     parser.add_argument("--duration", type=float, default=None, help="Run for N seconds then exit")
     parser.add_argument(
         "--flush-interval",
@@ -79,7 +127,13 @@ def main() -> None:
         format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
     )
     try:
-        asyncio.run(run_pipeline(duration=args.duration, flush_interval=args.flush_interval))
+        asyncio.run(
+            run_pipeline(
+                role=args.role,
+                duration=args.duration,
+                flush_interval=args.flush_interval,
+            )
+        )
     except KeyboardInterrupt:
         pass
 

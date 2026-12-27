@@ -1,10 +1,10 @@
 """
-event_bus.py — Swappable EventBus abstraction for Phase 2.
+event_bus.py — Swappable EventBus abstraction.
 
 Modes (controlled by EVENT_BUS env var):
   - `direct` (default): in-process asyncio.Queue — runs immediately with no Docker/Kafka.
   - `kafka`: Redpanda / Apache Kafka via `aiokafka` (KAFKA_BOOTSTRAP_SERVERS).
-             Switch on later without changing producer or consumer logic!
+             Switch on via EVENT_BUS=kafka without changing producer or consumer logic!
 """
 
 from __future__ import annotations
@@ -54,7 +54,6 @@ class DirectEventBus(EventBus):
 
     async def stop(self) -> None:
         self._running = False
-        # Wake blocked subscribers cleanly with sentinel None
         for qs in self._subscribers.values():
             for q in qs:
                 try:
@@ -75,7 +74,6 @@ class DirectEventBus(EventBus):
         self._published += 1
         for q in list(self._subscribers.get(topic, ())):
             if q.full():
-                # Drop oldest event under backpressure rather than stalling WebSocket reader
                 try:
                     q.get_nowait()
                     self._dropped += 1
@@ -108,6 +106,7 @@ class KafkaEventBus(EventBus):
     """
     Kafka / Redpanda EventBus backed by `aiokafka`.
     Used when EVENT_BUS=kafka and KAFKA_BOOTSTRAP_SERVERS is reachable.
+    Includes retry/backoff on initial broker connect for clean Docker startup.
     """
 
     mode = "kafka"
@@ -116,7 +115,7 @@ class KafkaEventBus(EventBus):
         self._bootstrap_servers = bootstrap_servers
         self._producer = None
 
-    async def start(self) -> None:
+    async def start(self, retries: int = 10, backoff: float = 2.0) -> None:
         try:
             from aiokafka import AIOKafkaProducer
         except ImportError as exc:
@@ -124,15 +123,32 @@ class KafkaEventBus(EventBus):
                 "EVENT_BUS=kafka requires `aiokafka`. Install with: pip install aiokafka"
             ) from exc
 
-        self._producer = AIOKafkaProducer(
-            bootstrap_servers=self._bootstrap_servers,
-            value_serializer=lambda v: json.dumps(v).encode("utf-8"),
-            key_serializer=lambda k: k.encode("utf-8") if k else None,
-            compression_type="gzip",
-            linger_ms=20,
-        )
-        await self._producer.start()
-        logger.info("KafkaEventBus started (bootstrap=%s).", self._bootstrap_servers)
+        last_err: Exception | None = None
+        for attempt in range(1, retries + 1):
+            producer = AIOKafkaProducer(
+                bootstrap_servers=self._bootstrap_servers,
+                value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+                key_serializer=lambda k: k.encode("utf-8") if k else None,
+                compression_type="gzip",
+                linger_ms=20,
+            )
+            try:
+                await producer.start()
+                self._producer = producer
+                logger.info("KafkaEventBus started (bootstrap=%s).", self._bootstrap_servers)
+                return
+            except Exception as exc:
+                last_err = exc
+                logger.warning(
+                    "Kafka broker not ready (%s/%d): %s. Retrying in %.1fs...",
+                    attempt, retries, exc, backoff,
+                )
+                try:
+                    await producer.stop()
+                except Exception:
+                    pass
+                await asyncio.sleep(backoff)
+        raise RuntimeError(f"Could not connect to Kafka/Redpanda at {self._bootstrap_servers}: {last_err}")
 
     async def stop(self) -> None:
         if self._producer is not None:
@@ -150,15 +166,32 @@ class KafkaEventBus(EventBus):
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         from aiokafka import AIOKafkaConsumer
 
-        consumer = AIOKafkaConsumer(
-            *topics,
-            bootstrap_servers=self._bootstrap_servers,
-            group_id=group_id,
-            auto_offset_reset="latest",
-            value_deserializer=lambda b: json.loads(b.decode("utf-8")),
-            enable_auto_commit=True,
-        )
-        await consumer.start()
+        consumer = None
+        for attempt in range(1, 11):
+            c = AIOKafkaConsumer(
+                *topics,
+                bootstrap_servers=self._bootstrap_servers,
+                group_id=group_id,
+                auto_offset_reset="latest",
+                value_deserializer=lambda b: json.loads(b.decode("utf-8")),
+                enable_auto_commit=True,
+            )
+            try:
+                await c.start()
+                consumer = c
+                logger.info("Kafka consumer subscribed to %s (group=%s).", topics, group_id)
+                break
+            except Exception as exc:
+                logger.warning("Kafka consumer connect retry %d/10: %s", attempt, exc)
+                try:
+                    await c.stop()
+                except Exception:
+                    pass
+                await asyncio.sleep(2.0)
+
+        if consumer is None:
+            raise RuntimeError(f"Kafka consumer failed to connect to {self._bootstrap_servers}")
+
         try:
             async for msg in consumer:
                 yield msg.topic, msg.value

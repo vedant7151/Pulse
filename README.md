@@ -10,8 +10,9 @@ Streams **30 USD crypto pairs across 8 sectors** with zero exchange API keys req
 
 ```text
 Coinbase Exchange WS  ┐
-  (30 pairs, no key)  ├─► MarketProducer ─► EventBus (direct / Kafka-Redpanda ready)
-Kraken Public WS v2   ┘                         │
+  (30 pairs, no key)  ├─► MarketProducer ─► Redpanda / Kafka (`market.ticks.raw`)
+Kraken Public WS v2   ┘                     (or in-process `EVENT_BUS=direct`)
+                                                │
                                                 ▼
                                          MarketConsumer
                              (delta OHLCV + spread rollups + Z-score alerts)
@@ -25,7 +26,7 @@ Kraken Public WS v2   ┘                         │
                                     │                      │
                                     ▼                      ▼
                                FastAPI Backend v3.0 (JWT + pulse_readonly role)
-                               ├─ WS /ws/live & SSE /stream/live
+                               ├─ WS /ws/live & SSE /stream/live (`kafka-relay`)
                                ├─ /market/* (candles, spreads, sectors, movers,
                                │             scatter, correlations, anomalies)
                                ├─ /forecast/* (background Prophet worker + MAPE %)
@@ -86,17 +87,42 @@ python backfill_crypto.py      # creates schema, seeds 30 pairs, backfills Coinb
 python setup_readonly_role.py  # creates `pulse_readonly` role and writes READONLY_DATABASE_URL to .env
 ```
 
-### 3. Run the backend
+### 3. Run the full stack with Docker Compose + Redpanda (recommended)
 ```bash
-uvicorn main:app --reload --port 8000
+docker compose up -d --build
 ```
-On startup, FastAPI hydrates snapshots from Neon, connects to both Coinbase & Kraken WebSockets, syncs with Redis (if configured), and runs the periodic Prophet forecast worker.
+This launches:
+- **Redpanda** (Kafka-compatible broker, no Zookeeper) — `localhost:19092` (external) / `redpanda:9092` (internal)
+- **Redpanda Init** — creates `market.ticks.raw`, `market.candles.1m`, `market.alerts.anomalies`
+- **Redpanda Console UI** — **http://localhost:8080** (inspect live topics, messages, lag)
+- **Producer** — Coinbase + Kraken WS → Redpanda (`market.ticks.raw`)
+- **Consumer** — Redpanda → Neon OHLCV rollups + Upstash Redis snapshots/Pub-Sub + anomaly alerts
+- **FastAPI Backend v3** — **http://localhost:8000** (`kafka-relay` + Redis Pub/Sub + Prophet worker)
+- **React Frontend (Nginx)** — **http://localhost:5173**
 
-*(Optional standalone ingestion runner: `python -m ingestion.runner --duration 25`)*
+Stop the stack anytime with `docker compose down`.
 
-### 4. Run the frontend
+### Published Docker Images (GitHub Container Registry)
+GitHub Actions ([`docker-publish.yml`](.github/workflows/docker-publish.yml)) automatically builds and publishes both images to GHCR on every push to `main`:
+- `ghcr.io/vedant7151/pulse-backend:latest`
+- `ghcr.io/vedant7151/pulse-frontend:latest`
+
+*(Docker images exceed GitHub's 100 MB per-file Git limit, so they are hosted in GHCR instead of being committed directly into the repo.)*
+
+Pull them directly with:
 ```bash
-cd ../frontend
+docker pull ghcr.io/vedant7151/pulse-backend:latest
+docker pull ghcr.io/vedant7151/pulse-frontend:latest
+```
+
+### Alternative: Run locally without Docker (`EVENT_BUS=direct`)
+```bash
+# Terminal 1 (backend)
+cd backend
+uvicorn main:app --reload --port 8000
+
+# Terminal 2 (frontend)
+cd frontend
 npm install
 npm run dev
 ```
@@ -120,8 +146,12 @@ Covers JWT auth, all `/market/*` endpoints, Prophet forecasts, `sqlglot` AST saf
 ## Project Structure
 ```text
 Pulse/
+├── docker-compose.yml           # Full 7-service stack (Redpanda, Console, Producer, Consumer, API, UI)
+├── .github/workflows/
+│   └── docker-publish.yml       # Auto-builds & pushes images to GHCR
 ├── backend/
-│   ├── main.py                  # FastAPI v3 app (WS/SSE, market, forecast, AI, PDF)
+│   ├── Dockerfile               # Python 3.12-slim + Prophet image
+│   ├── main.py                  # FastAPI v3 app (WS/SSE, kafka-relay, market, forecast, AI, PDF)
 │   ├── db.py                    # Neon Postgres engines + read-only timeout helper
 │   ├── state.py                 # RedisStateStore (snapshots, TTL cache, Pub/Sub + memory fallback)
 │   ├── schema.py                # Idempotent crypto rollup schema builder

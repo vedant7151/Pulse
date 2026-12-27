@@ -20,5 +20,4 @@ psycopg2-binary==2.9.9
 websockets>=13.0
 sqlglot>=25.0
 redis>=5.0
-# Optional (only when enabling EVENT_BUS=kafka / Redpanda Docker later):
-# aiokafka>=0.11
+aiokafka>=0.11
