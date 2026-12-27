@@ -433,7 +433,7 @@ def classify_sentiment(answer_text: str, client: OpenAI, model: str) -> str:
     try:
         resp = client.chat.completions.create(
             model=model,
-            max_tokens=8,
+            max_tokens=160,
             temperature=0.0,
             messages=[
                 {
@@ -485,7 +485,7 @@ def run_agent_step(
             tools=TOOLS,
             tool_choice="auto",
             temperature=0.1,
-            max_tokens=600,
+            max_tokens=1000,
         )
         choice = resp.choices[0].message
 

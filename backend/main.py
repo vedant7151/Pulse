@@ -13,8 +13,6 @@ Features:
 - JWT auth, Groq AI executive summary (TTL cached), PDF export, rate limiting
 """
 
-from __future__ import annotations
-
 import asyncio
 import json
 import logging
@@ -945,7 +943,7 @@ Rules:
     try:
         resp = client.chat.completions.create(
             model=GROQ_MODEL,
-            max_tokens=220,
+            max_tokens=700,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.2,
         )
@@ -959,7 +957,8 @@ Rules:
         "anomalies": anomalies[:5],
         "cached_at": time.time(),
     }
-    state.cache_set("summary:market", result, ttl_sec=SUMMARY_CACHE_TTL)
+    if summary_text and not summary_text.startswith("Summary generation failed:"):
+        state.cache_set("summary:market", result, ttl_sec=SUMMARY_CACHE_TTL)
     return result
 
 
@@ -1045,7 +1044,7 @@ Write 2-3 clear, concise sentences suitable for a live crypto market dashboard. 
         try:
             ans_resp = client.chat.completions.create(
                 model=GROQ_MODEL,
-                max_tokens=280,
+                max_tokens=700,
                 messages=[{"role": "user", "content": synth_prompt}],
                 temperature=0.2,
             )
@@ -1123,7 +1122,7 @@ Write 2-3 crisp market-analyst sentences. Lead with the key coin, price, or perc
         try:
             stream = client.chat.completions.create(
                 model=GROQ_MODEL,
-                max_tokens=280,
+                max_tokens=700,
                 messages=[{"role": "user", "content": synth_prompt}],
                 temperature=0.2,
                 stream=True,
