@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  WS_URL, downloadPDF, fetchAnomalies, fetchAssets, fetchAvailableForecasts,
+  IS_SAME_ORIGIN_API, WS_URL, downloadPDF, fetchAnomalies, fetchAssets, fetchAvailableForecasts,
   fetchCandles, fetchCorrelations, fetchForecast, fetchLiveMarket, fetchMovers,
   fetchScatter, fetchSectors, fetchSpreads, triggerForecast,
 } from '../../api/client'
@@ -179,11 +179,14 @@ export default function Dashboard() {
     load('forecast', () => fetchForecast(selectedSymbol, forecastTf), setForecast)
   }, [selectedSymbol, forecastTf])
 
-  // Live WebSocket stream with auto-reconnect
+  // Live WebSocket stream with auto-reconnect.
+  // On serverless deployments (same-origin `/api`), connect directly to Coinbase's
+  // zero-auth public ticker WS so prices still tick live with zero server idle cost!
   useEffect(() => {
     let ws = null
     let closed = false
     let retryTimer = null
+    let pollTimer = null
 
     const triggerFlash = (sym, dir) => {
       setFlashMap((prev) => ({ ...prev, [sym]: dir }))
@@ -197,7 +200,62 @@ export default function Dashboard() {
       }, 650)
     }
 
-    const connect = () => {
+    const applyTick = (t) => {
+      setLiveMap((prev) => {
+        const cur = prev[t.symbol] || {}
+        const oldPrice = cur.price
+        if (oldPrice && t.exchange === 'coinbase' && t.price !== oldPrice) {
+          triggerFlash(t.symbol, t.price > oldPrice ? 'up' : 'down')
+        }
+        const cbP = t.exchange === 'coinbase' ? t.price : cur.coinbase_price
+        const krP = t.exchange === 'kraken' ? t.price : cur.kraken_price
+        const diff = cbP && krP && krP > 0 ? ((cbP - krP) / krP) * 100 : cur.exchange_diff_pct
+        const nextItem =
+          t.exchange === 'coinbase' || !cur.price
+            ? { ...cur, ...t, coinbase_price: cbP, kraken_price: krP, exchange_diff_pct: diff }
+            : { ...cur, kraken_price: krP, exchange_diff_pct: diff }
+        return { ...prev, [t.symbol]: nextItem }
+      })
+    }
+
+    const connectDirectCoinbase = () => {
+      if (closed || !assets.length) return
+      setWsStatus('connecting')
+      ws = new WebSocket('wss://ws-feed.exchange.coinbase.com')
+      ws.onopen = () => {
+        setWsStatus('live')
+        ws.send(JSON.stringify({
+          type: 'subscribe',
+          product_ids: assets.map((a) => a.coinbase_id || a.symbol),
+          channels: ['ticker'],
+        }))
+      }
+      ws.onmessage = (ev) => {
+        try {
+          const m = JSON.parse(ev.data)
+          if (m.type !== 'ticker' || !m.product_id || !m.price) return
+          const price = Number(m.price)
+          const open24 = Number(m.open_24h || 0)
+          const chg = open24 > 0 ? ((price - open24) / open24) * 100 : undefined
+          applyTick({
+            symbol: m.product_id,
+            exchange: 'coinbase',
+            price,
+            change_24h_pct: chg != null ? Number(chg.toFixed(2)) : undefined,
+            volume_24h: m.volume_24h ? Number(m.volume_24h) : undefined,
+            ts: m.time || new Date().toISOString(),
+          })
+        } catch {}
+      }
+      ws.onerror = () => ws?.close()
+      ws.onclose = () => {
+        if (closed) return
+        setWsStatus('offline')
+        retryTimer = setTimeout(connectDirectCoinbase, 3000)
+      }
+    }
+
+    const connectBackendWs = () => {
       if (closed) return
       setWsStatus('connecting')
       ws = new WebSocket(`${WS_URL}/ws/live`)
@@ -225,22 +283,7 @@ export default function Dashboard() {
               return next
             })
           } else if (msg.type === 'tick' && msg.data) {
-            const t = msg.data
-            setLiveMap((prev) => {
-              const cur = prev[t.symbol] || {}
-              const oldPrice = cur.price
-              if (oldPrice && t.exchange === 'coinbase' && t.price !== oldPrice) {
-                triggerFlash(t.symbol, t.price > oldPrice ? 'up' : 'down')
-              }
-              const cbP = t.exchange === 'coinbase' ? t.price : cur.coinbase_price
-              const krP = t.exchange === 'kraken' ? t.price : cur.kraken_price
-              const diff = cbP && krP && krP > 0 ? ((cbP - krP) / krP) * 100 : cur.exchange_diff_pct
-              const nextItem =
-                t.exchange === 'coinbase' || !cur.price
-                  ? { ...cur, ...t, coinbase_price: cbP, kraken_price: krP, exchange_diff_pct: diff }
-                  : { ...cur, kraken_price: krP, exchange_diff_pct: diff }
-              return { ...prev, [t.symbol]: nextItem }
-            })
+            applyTick(msg.data)
           } else if (msg.type === 'anomaly' && msg.data) {
             setAnomalies((prev) => [{ ...msg.data, isNew: true }, ...prev].slice(0, 40))
           }
@@ -250,17 +293,39 @@ export default function Dashboard() {
       ws.onclose = () => {
         if (closed) return
         setWsStatus('offline')
-        retryTimer = setTimeout(connect, 3000)
+        retryTimer = setTimeout(connectBackendWs, 3000)
       }
     }
 
-    connect()
+    if (IS_SAME_ORIGIN_API) {
+      connectDirectCoinbase()
+      // Light periodic refresh for Kraken comparison & persisted anomalies
+      pollTimer = setInterval(() => {
+        fetchLiveMarket()
+          .then((res) => {
+            setHealth(res.health || [])
+            setLiveMap((prev) => {
+              const next = { ...prev }
+              for (const a of res.assets || []) {
+                if (!next[a.symbol]) next[a.symbol] = a
+                else if (a.kraken_price != null) next[a.symbol] = { ...next[a.symbol], kraken_price: a.kraken_price }
+              }
+              return next
+            })
+          })
+          .catch(() => {})
+      }, 30000)
+    } else {
+      connectBackendWs()
+    }
+
     return () => {
       closed = true
       clearTimeout(retryTimer)
+      clearInterval(pollTimer)
       ws?.close()
     }
-  }, [])
+  }, [assets])
 
   const sectorOptions = useMemo(
     () => ['All', ...new Set(assets.map((a) => a.category))],

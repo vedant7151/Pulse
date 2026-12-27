@@ -312,7 +312,6 @@ async def lifespan(app: FastAPI):
         )
 
     await asyncio.to_thread(_hydrate_snapshots_from_db)
-    await state.start_pubsub()
 
     stop_event = asyncio.Event()
     tasks: list[asyncio.Task] = []
@@ -322,6 +321,8 @@ async def lifespan(app: FastAPI):
 
     enable_stream = os.getenv("ENABLE_LIVE_STREAM", "true").lower() in ("1", "true", "yes")
     event_bus_mode = os.getenv("EVENT_BUS", "direct").strip().lower()
+    if enable_stream or event_bus_mode == "kafka":
+        await state.start_pubsub()
     if enable_stream:
         bus = get_event_bus()
         await bus.start()

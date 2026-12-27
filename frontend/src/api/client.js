@@ -1,7 +1,10 @@
 import axios from 'axios'
 
 export const BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000'
-export const WS_URL = BASE_URL.replace(/^http/, 'ws')
+export const WS_URL = BASE_URL.startsWith('http')
+  ? BASE_URL.replace(/^http/, 'ws')
+  : `${window.location.origin.replace(/^http/, 'ws')}${BASE_URL.startsWith('/') ? '' : '/'}${BASE_URL}`
+export const IS_SAME_ORIGIN_API = !BASE_URL.startsWith('http')
 
 const api = axios.create({ baseURL: BASE_URL })
 
