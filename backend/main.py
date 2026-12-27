@@ -1044,7 +1044,7 @@ Write 2-3 clear, concise sentences suitable for a live crypto market dashboard. 
         try:
             ans_resp = client.chat.completions.create(
                 model=GROQ_MODEL,
-                max_tokens=700,
+                max_tokens=1400,
                 messages=[{"role": "user", "content": synth_prompt}],
                 temperature=0.2,
             )
@@ -1122,7 +1122,7 @@ Write 2-3 crisp market-analyst sentences. Lead with the key coin, price, or perc
         try:
             stream = client.chat.completions.create(
                 model=GROQ_MODEL,
-                max_tokens=700,
+                max_tokens=1400,
                 messages=[{"role": "user", "content": synth_prompt}],
                 temperature=0.2,
                 stream=True,
