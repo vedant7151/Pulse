@@ -252,6 +252,7 @@ def _exec_forecast(args: dict[str, Any]) -> tuple[list[dict[str, Any]], str | No
     trimmed = data[-44:]
     for r in trimmed:
         r["mape_pct"] = res.get("mape_pct")
+        r["confidence_interval"] = "80%"
     return trimmed, None, None
 
 

@@ -129,7 +129,7 @@ function InlineChart({ chart }) {
 
 function ResultTable({ rows }) {
   if (!rows?.length) return null
-  const cols = Object.keys(rows[0]).filter((c) => c !== 'mape_pct').slice(0, 7)
+  const cols = Object.keys(rows[0]).filter((c) => c !== 'mape_pct' && c !== 'confidence_interval').slice(0, 7)
   const shown = rows.slice(0, 8)
   return (
     <div className="mt-3 overflow-x-auto rounded-lg border border-slate-700">

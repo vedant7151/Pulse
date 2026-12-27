@@ -943,7 +943,7 @@ Rules:
     try:
         resp = client.chat.completions.create(
             model=GROQ_MODEL,
-            max_tokens=700,
+            max_tokens=1200,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.2,
         )
@@ -1040,7 +1040,7 @@ async def nl_query(
 Tool used: {agent_res['tool_used']}
 Results (first 20): {json.dumps(agent_res['rows'][:20], default=str, indent=2)}
 
-Write 2-3 clear, concise sentences suitable for a live crypto market dashboard. Lead with the key coin/number. Do not mention SQL."""
+Write 2-3 clear, concise sentences suitable for a live crypto market dashboard. Lead with the key coin/number. If discussing Prophet forecast bands, note that lower/upper bounds represent an 80% confidence interval (not 95%). Do not mention SQL."""
         try:
             ans_resp = client.chat.completions.create(
                 model=GROQ_MODEL,
@@ -1116,7 +1116,7 @@ async def nl_query_stream(
 Tool used: {agent_res['tool_used']}
 Results (first 20): {json.dumps(agent_res['rows'][:20], default=str, indent=2)}
 
-Write 2-3 crisp market-analyst sentences. Lead with the key coin, price, or percentage. Do not mention SQL or tool names."""
+Write 2-3 crisp market-analyst sentences. Lead with the key coin, price, or percentage. If discussing Prophet forecast bands, note that lower/upper bounds represent an 80% confidence interval (not 95%). Do not mention SQL or tool names."""
 
         answer_parts: list[str] = []
         try:
